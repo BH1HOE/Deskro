@@ -1,0 +1,23 @@
+# 构建产物
+bin/
+obj/
+publish/
+publish_sc*/
+
+# 运行期数据（含昵称、局域网地址、聊天记录、录音文件）
+data/
+
+# 可执行文件不进仓库，统一放到 Releases
+*.exe
+*.pdb
+
+# 压缩包、本地配置、截图草稿
+*.rar
+*.zip
+*.user
+测试-*.png
+
+# 系统杂项
+Thumbs.db
+desktop.ini
+.DS_Store
