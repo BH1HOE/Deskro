@@ -4,7 +4,7 @@
 
 做它的原因很朴素——记性越来越差，老忘事，需要一个随时能提醒自己的东西。后来朋友试用提了一堆意见，功能就这么一项项长了出来。**五岁这版，多了一个会陪你工作的桌面宠物「萌小强」。**
 
-![桌小强主界面](docs/main.png)
+![桌小强主界面](https://raw.githubusercontent.com/BH1HOE/Deskro/main/docs/main.png)
 
 ## 五岁新增
 
@@ -15,7 +15,7 @@
 
 ## 萌小强
 
-![萌小强趴在键盘上睡觉](docs/pet-mengxiaoqiang.gif)
+![萌小强趴在键盘上睡觉](https://raw.githubusercontent.com/BH1HOE/Deskro/main/docs/pet-mengxiaoqiang.gif)
 
 - 你敲键盘，她在旁边跟着敲，敲出来的字符会浮在头顶
 - 自带一套键盘音效，打字有节奏感（可在设置里开关）

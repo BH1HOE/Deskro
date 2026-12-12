@@ -281,8 +281,14 @@ namespace DesktopNotes
 
     public class QuickApp
     {
+        // Path 保存的是「程序本身」的路径：拖进来的是 .lnk，就把里面指向的真实程序取出来存这里，
+        // 这样桌面上的快捷方式删掉了，框里的东西照样能打开
         public string Path { get; set; }
         public string Name { get; set; }
+        // 由 .lnk 解析出来的真实目标、启动参数、起始位置
+        public string Target { get; set; }
+        public string Args { get; set; }
+        public string WorkDir { get; set; }
     }
 
     public class HistoryItem
@@ -6525,6 +6531,31 @@ namespace DesktopNotes
         }
 
         // ---------------- 快捷应用 ----------------
+        // 解析 .lnk，拿到它真正指向的程序、启动参数和起始位置。
+        // 桌面上的快捷方式只是层壳，壳删了里面还在，所以框里存壳里面的东西，不存壳。
+        private static bool TryResolveLnk(string lnk, out string target, out string args, out string workDir)
+        {
+            target = ""; args = ""; workDir = "";
+            try
+            {
+                var t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null) return false;
+                dynamic sh = Activator.CreateInstance(t);
+                dynamic sc = sh.CreateShortcut(lnk);
+                target = ((string)sc.TargetPath ?? "").Trim();
+                args = ((string)sc.Arguments ?? "").Trim();
+                workDir = ((string)sc.WorkingDirectory ?? "").Trim();
+                if (target.Length == 0) return false;
+                return File.Exists(target) || Directory.Exists(target);
+            }
+            catch { return false; }
+        }
+
+        private static string AppKey(QuickApp a)
+        {
+            return (!string.IsNullOrEmpty(a.Target) ? a.Target : a.Path) ?? "";
+        }
+
         private void AddApp(string path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
@@ -6534,9 +6565,40 @@ namespace DesktopNotes
                 MessageBox.Show(this, "只能拖入快捷方式或可执行文件。", "提示");
                 return;
             }
-            if (_apps.Any(a => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase))) return;
 
-            _apps.Add(new QuickApp { Path = path, Name = Path.GetFileNameWithoutExtension(path) });
+            string name = Path.GetFileNameWithoutExtension(path);
+            var app = new QuickApp { Path = path, Name = name };
+
+            if (ext == ".lnk")
+            {
+                string t, a, w;
+                if (TryResolveLnk(path, out t, out a, out w))
+                {
+                    // 存真实目标：桌面上的 .lnk 删了也不影响
+                    app.Target = t;
+                    app.Args = a;
+                    app.WorkDir = w;
+                }
+                else
+                {
+                    // 解析不出来（应用商店应用、目标不是本地文件等）：把快捷方式本身复制一份到
+                    // data\shortcuts，框里指向这份副本，桌面上的删掉也不影响
+                    try
+                    {
+                        string dir = Path.Combine(_dataDir, "shortcuts");
+                        Directory.CreateDirectory(dir);
+                        string copy = Path.Combine(dir, name + ".lnk");
+                        File.Copy(path, copy, true);
+                        app.Path = copy;
+                    }
+                    catch { }
+                }
+            }
+
+            string key = AppKey(app);
+            if (_apps.Any(x => string.Equals(AppKey(x), key, StringComparison.OrdinalIgnoreCase))) return;
+
+            _apps.Add(app);
             SaveApps();
             RenderApps();
         }
@@ -6547,7 +6609,12 @@ namespace DesktopNotes
             _appFlow.Controls.Clear();
             foreach (var app in _apps)
             {
-                var tile = new AppTile { Item = app, Icon = Utility.LoadIcon(app.Path, 36) };
+                // 图标也从真实目标上取，不取桌面那个壳
+                Image icon = Utility.LoadIcon(AppKey(app), 36);
+                if (icon == null && !string.Equals(AppKey(app), app.Path, StringComparison.OrdinalIgnoreCase))
+                    icon = Utility.LoadIcon(app.Path, 36);
+
+                var tile = new AppTile { Item = app, Icon = icon };
                 tile.Launch += (s, e) => LaunchApp(app);
                 tile.Removed += (s, e) =>
                 {
@@ -6565,12 +6632,25 @@ namespace DesktopNotes
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                string target = AppKey(app);
+                if (!File.Exists(target) && !Directory.Exists(target))
                 {
-                    FileName = app.Path,
+                    MessageBox.Show(this,
+                        "找不到这个程序了：\n" + target + "\n\n它可能被移动、改名或卸载了，把它重新拖进框里就行。",
+                        "提示");
+                    return;
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = target,
                     UseShellExecute = true,
-                    WorkingDirectory = Path.GetDirectoryName(app.Path)
-                });
+                    WorkingDirectory = (!string.IsNullOrEmpty(app.WorkDir) && Directory.Exists(app.WorkDir))
+                        ? app.WorkDir
+                        : (Path.GetDirectoryName(target) ?? "")
+                };
+                if (!string.IsNullOrEmpty(app.Args)) psi.Arguments = app.Args;
+                Process.Start(psi);
             }
             catch (Exception ex)
             {
@@ -6823,7 +6903,25 @@ namespace DesktopNotes
             var list = LoadList<QuickApp>("quickapps.json", x => !string.IsNullOrEmpty(x.Path));
             if (list == null) return;
             _apps.Clear();
-            _apps.AddRange(list);
+
+            bool changed = false;
+            foreach (var a in list)
+            {
+                // 老版本直接存的是桌面 .lnk 的路径，桌面上一删就成了死链；
+                // 这里顺手补一次解析，换成真实目标并写回
+                if (string.IsNullOrEmpty(a.Target) && string.IsNullOrEmpty(a.Args) &&
+                    string.Equals(Path.GetExtension(a.Path), ".lnk", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(a.Path))
+                {
+                    string t, ar, w;
+                    if (TryResolveLnk(a.Path, out t, out ar, out w))
+                    {
+                        a.Target = t; a.Args = ar; a.WorkDir = w; changed = true;
+                    }
+                }
+                _apps.Add(a);
+            }
+            if (changed) SaveApps();
         }
 
         private void SaveAll()
