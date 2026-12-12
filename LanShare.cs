@@ -57,6 +57,9 @@ namespace DesktopNotes
         public event Action<LanPeer, ChatMsg> Incoming;
         // 语音通话信令：kind = call / callacc / callrej / callbye，附带通话 ID
         public event Action<LanPeer, string, string> CallSignal;
+        // 视频通话信令：kind = vcall / vcacc / vrej / vbye / vmode，附带通话 ID 和画面来源（cam / screen）
+        public event Action<LanPeer, string, string, string> VideoSignal;
+        public event Action<LanPeer, string, System.Net.Sockets.NetworkStream> VideoStream;   // 画面走 TCP 流
         // 收文件前问一句，返回 false 就不收
         public Func<LanPeer, string, long, bool> Accepter;
 
@@ -325,7 +328,7 @@ namespace DesktopNotes
                     byte[] hb = new byte[hl];
                     if (!ReadFull(s, hb, hl)) return;
 
-                    string t = "", fname = "", text = "", nick = "", pid = "", callid = "";
+                    string t = "", fname = "", text = "", nick = "", pid = "", callid = "", mode = "";
                     int dur = 0;
                     long size = 0;
                     try
@@ -335,7 +338,7 @@ namespace DesktopNotes
                             var r = doc.RootElement;
                             t = Str(r, "t"); fname = Str(r, "fname"); text = Str(r, "text");
                             nick = Str(r, "name"); pid = Str(r, "id");
-                            callid = Str(r, "callid");
+                            callid = Str(r, "callid"); mode = Str(r, "mode");
                             dur = (int)Long(r, "dur"); size = Long(r, "size");
                         }
                     }
@@ -345,11 +348,29 @@ namespace DesktopNotes
                     try { ip = ((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString(); } catch { }
                     var peer = new LanPeer { Id = pid, Name = string.IsNullOrEmpty(nick) ? ip : nick, Ip = ip, Port = ChatPort };
 
+                    // 画面流：这条连接接下来就是连续的画面数据，不能当普通消息处理
+                    if (t == "vs")
+                    {
+                        try { c.ReceiveTimeout = 0; } catch { }   // 画面流是长连接，不能带 10 秒超时
+                        var vst = VideoStream;
+                        if (vst != null) { try { vst(peer, callid, s); } catch { } }
+                        return;
+                    }
+
                     // 语音通话信令：只是通知一句，不带音频数据
                     if (t == "call" || t == "callacc" || t == "callrej" || t == "callbye")
                     {
                         var cs = CallSignal;
                         if (cs != null) { try { cs(peer, t, callid); } catch { } }
+                        return;
+                    }
+
+                    // 视频通话信令：vcall 里还带着画面来源；远程控制用 rcreq/rcacc/rcrej/rcstop
+                    if (t == "vcall" || t == "vcacc" || t == "vrej" || t == "vbye" || t == "vmode" || t == "vneed"
+                        || t == "rcreq" || t == "rcacc" || t == "rcrej" || t == "rcstop")
+                    {
+                        var vs = VideoSignal;
+                        if (vs != null) { try { vs(peer, t, callid, mode); } catch { } }
                         return;
                     }
 
@@ -503,6 +524,12 @@ namespace DesktopNotes
                         if (m.Kind == "text") h["text"] = m.Text ?? "";
                         if (m.Kind == "call" || m.Kind == "callacc" || m.Kind == "callrej" || m.Kind == "callbye")
                             h["callid"] = m.Text ?? "";
+                        if (m.Kind == "vcall" || m.Kind == "vcacc" || m.Kind == "vrej" || m.Kind == "vbye" || m.Kind == "vmode" || m.Kind == "vneed"
+                            || m.Kind == "rcreq" || m.Kind == "rcacc" || m.Kind == "rcrej" || m.Kind == "rcstop")
+                        {
+                            h["callid"] = m.Text ?? "";
+                            h["mode"] = m.Mode ?? "cam";
+                        }
                         if (m.Kind == "file" || m.Kind == "voice")
                         {
                             h["fname"] = fname;
@@ -849,3 +876,4 @@ namespace DesktopNotes
         }
     }
 }
+

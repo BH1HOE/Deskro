@@ -217,6 +217,11 @@ namespace DesktopNotes
                 MessageBox.Show("正在通话中，先挂断再打给下一个人。", "内部通讯");
                 return;
             }
+            if (VideoHub.Busy)
+            {
+                MessageBox.Show("正在视频通话中，先挂断再打电话。", "内部通讯");
+                return;
+            }
 
             peer = Fresh(peer);
             var vc = new VoiceCall(peer, true, null);
@@ -239,7 +244,7 @@ namespace DesktopNotes
 
             if (kind == "call")
             {
-                if (Current != null)
+                if (Current != null || VideoHub.Busy)
                 {
                     Signal(peer, "callrej", id);
                     return;
@@ -606,8 +611,8 @@ namespace DesktopNotes
         {
             if (_mode != Mode.Talk || _call == null) return;
             bool m = _call.Muted;
-            _bLeft.Text = m ? "已静音" : "静音";
-            _bLeft.Fill = m ? Theme.Accent : Theme.Card;
+            _bLeft.Text = "麦克风";                       // 固定三个字，开/关靠底色区分
+            _bLeft.Fill = m ? Color.FromArgb(96, 102, 112) : Theme.Card;
             _bLeft.TextColor = m ? Color.White : Theme.Sub;
             _bLeft.Invalidate();
         }

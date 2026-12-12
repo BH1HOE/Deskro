@@ -313,6 +313,17 @@ namespace DesktopNotes
         public bool StickerHasPos { get; set; }
         public int StickerX { get; set; }
         public int StickerY { get; set; }
+        // 桌面宠物
+        public bool Pet { get; set; }
+        public bool PetHasPos { get; set; }
+        public int PetX { get; set; }
+        public int PetY { get; set; }
+        // 宠物自己是否总在前端（右键菜单可切）
+        public bool PetTop { get; set; } = true;
+        // 宠物键盘音效
+        public bool PetSound { get; set; } = true;
+        // 宠物敲键弹的曲子：0 生日快乐 / 1 我是一个粉刷匠 / 2 小星星
+        public int PetMelody { get; set; }
         // 局域网互传：自己的昵称
         public string LanNick { get; set; } = "";
     }
@@ -328,6 +339,8 @@ namespace DesktopNotes
         public int Weekday;  // 1=周一 … 7=周日
         public int MonthDay;
         public string Date;
+        // 句子里有没有明说几点；没说就用待办那一行的时间输入框兜底
+        public bool HasTime;
 
         public AlarmItem ToAlarm(string text)
         {
@@ -436,7 +449,9 @@ namespace DesktopNotes
                     }
                 }
             }
-            if (!hasTime) return null;
+            // 没写几点也算数：只要有「每月10号」「每周三」这种重复说法，就先记下来
+            q.HasTime = hasTime;
+            if (!hasTime) { q.Hour = 0; q.Min = 0; }
 
             // 3) 剩下的就是事儿
             foreach (var s in strip) text = text.Replace(s, " ");
@@ -985,6 +1000,19 @@ namespace DesktopNotes
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             Gfx.FillRound(e.Graphics, Theme.Card, new Rectangle(0, 0, Width - 1, Height - 1), 10);
+        }
+    }
+
+    // 不可见的焦点接收器：点空白处时把焦点从输入框抢走，让占位提示重新出现
+    internal class FocusSink : Panel
+    {
+        public FocusSink()
+        {
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = false;
+            Size = new Size(1, 1);
+            Location = new Point(-100, -100);
+            BackColor = Theme.Bg;
         }
     }
 
@@ -2364,15 +2392,17 @@ namespace DesktopNotes
     // ============================ 设置面板 ============================
     internal class SettingsPopup : Form
     {
-        private static readonly string[] Labels = { "修改头像", "保持最前", "桌面贴纸", "界面颜色", "文字颜色", "开机启动", "备份恢复", "软件更新", "打赏作者" };
+        private static readonly string[] Labels = { "修改头像", "保持最前", "桌面贴纸", "桌面宠物", "界面颜色", "文字颜色", "开机启动", "备份恢复", "软件更新", "打赏作者" };
 
         public bool TopmostOn;
         public bool StickerOn;
+        public bool PetOn;
         public bool AutoStartOn;
         public bool SuppressClose;
 
         public Action OnTopmostToggled;
         public Action OnStickerToggled;
+        public Action OnPetToggled;
         public Action OnPickBg;
         public Action OnPickText;
         public Action OnAutoStartToggled;
@@ -2393,7 +2423,7 @@ namespace DesktopNotes
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
-            ClientSize = new Size(250, 416);
+            ClientSize = new Size(250, 460);
             BackColor = Theme.Card;
             Font = Theme.FR(14f);
             DoubleBuffered = true;
@@ -2451,24 +2481,28 @@ namespace DesktopNotes
                     if (OnStickerToggled != null) OnStickerToggled();
                     break;
                 case 3:
-                    if (OnPickBg != null) OnPickBg();
+                    PetOn = !PetOn;
+                    if (OnPetToggled != null) OnPetToggled();
                     break;
                 case 4:
-                    if (OnPickText != null) OnPickText();
+                    if (OnPickBg != null) OnPickBg();
                     break;
                 case 5:
+                    if (OnPickText != null) OnPickText();
+                    break;
+                case 6:
                     AutoStartOn = !AutoStartOn;
                     if (OnAutoStartToggled != null) OnAutoStartToggled();
                     break;
-                case 6:
+                case 7:
                     Close();
                     if (OnBackup != null) OnBackup();
                     return;
-                case 7:
+                case 8:
                     Close();
                     if (OnUpdate != null) OnUpdate();
                     return;
-                case 8:
+                case 9:
                     Close();
                     if (OnReward != null) OnReward();
                     return;
@@ -2497,9 +2531,9 @@ namespace DesktopNotes
                     g.DrawString(Labels[i], f, b, new RectangleF(r.X + 12, r.Y, r.Width - 70, r.Height), sf);
 
                 int cy = r.Y + r.Height / 2;
-                if (i == 1 || i == 2 || i == 5)
+                if (i == 1 || i == 2 || i == 3 || i == 6)
                 {
-                    bool on = i == 1 ? TopmostOn : (i == 2 ? StickerOn : AutoStartOn);
+                    bool on = i == 1 ? TopmostOn : (i == 2 ? StickerOn : (i == 3 ? PetOn : AutoStartOn));
                     var sw = new Rectangle(r.Right - 52, cy - 10, 40, 20);
                     using (var p = Gfx.Round(sw, 10))
                     using (var b = new SolidBrush(on ? Theme.Accent : Theme.Mix(Theme.Card, Theme.TextColor, 0.22)))
@@ -2508,11 +2542,11 @@ namespace DesktopNotes
                     using (var b = new SolidBrush(Color.White))
                         g.FillEllipse(b, new Rectangle(kx, sw.Y + 2, 16, 16));
                 }
-                else if (i == 3 || i == 4)
+                else if (i == 4 || i == 5)
                 {
                     var sw = new Rectangle(r.Right - 52, cy - 10, 40, 20);
                     using (var p = Gfx.Round(sw, 6))
-                    using (var b = new SolidBrush(i == 3 ? Theme.Bg : Theme.TextColor))
+                    using (var b = new SolidBrush(i == 4 ? Theme.Bg : Theme.TextColor))
                         g.FillPath(b, p);
                     Gfx.StrokeRound(g, Theme.Line, sw, 6, 1f);
                 }
@@ -3749,6 +3783,8 @@ namespace DesktopNotes
 
         private RoundInput _taskBox;
         private TextBox _taskInput;
+        private Label _taskHint;
+        private FocusSink _focusSink;
         private FlatButton _btnAddTask;
         private HintFlow _taskFlow;
         private Label _lblStat;
@@ -3759,7 +3795,7 @@ namespace DesktopNotes
 
         // ---------------- 滚动通告（远程推送） ----------------
         // 程序版本号：发布新版时改这里，同时把 notice.json 里的 ver 也往上加
-        private const string AppVer = "1.0";
+        private const string AppVer = "1.0.2";
         // 远程通告地址，按顺序尝试，前面失败就退到下一个
         private static readonly string[] NoticeUrls = new string[]
         {
@@ -3828,6 +3864,10 @@ namespace DesktopNotes
             _recDir = Path.Combine(AppContext.BaseDirectory, "录音");
 
             BuildUi();
+            // 点空白处时把焦点从待办输入框移走，占位提示才会重新出现
+            _focusSink = new FocusSink();
+            Controls.Add(_focusSink);
+            HookFocusClear(this);
             LoadConfig();
             LoadTasks();
             LoadAlarms();
@@ -3849,6 +3889,10 @@ namespace DesktopNotes
             if (_cfg.Sticker)
             {
                 try { ShowSticker(); } catch { }
+            }
+            if (_cfg.Pet)
+            {
+                try { ApplyPet(); } catch { }
             }
 
             _clockTimer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -3873,12 +3917,14 @@ namespace DesktopNotes
                 if (_marquee != null) _marquee.Stop();
                 if (_lan != null) _lan.Stop();
                 CallHub.Shutdown();
+                VideoHub.Shutdown();
                 foreach (var kv in _chats.ToList())
                 {
                     try { if (kv.Value != null && !kv.Value.IsDisposed) kv.Value.Close(); } catch { }
                 }
                 _chats.Clear();
                 if (_sticker != null && !_sticker.IsDisposed) _sticker.Close();
+                if (_pet != null && !_pet.IsDisposed) _pet.Close();
                 SettlePendingFile();
                 SaveAll();
             };
@@ -4015,6 +4061,26 @@ namespace DesktopNotes
             };
             _taskInput.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) AddTask(); };
             _taskBox.Controls.Add(_taskInput);
+
+            // 空框且没聚焦时显示灰色提示文字，点进来就消失
+            _taskHint = new Label
+            {
+                AutoSize = false,
+                Text = "这里输入待办内容。。。",
+                ForeColor = Theme.Dim,
+                BackColor = Theme.Card,
+                Font = Theme.F(15f, FontStyle.Regular),
+                Bounds = new Rectangle(14, 10, 300, 20),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Cursor = Cursors.IBeam
+            };
+            _taskHint.Click += (s, e) => _taskInput.Focus();
+            _taskInput.TextChanged += (s, e) => ApplyTaskHint();
+            _taskInput.GotFocus += (s, e) => ApplyTaskHint();
+            _taskInput.LostFocus += (s, e) => ApplyTaskHint();
+            _taskBox.Controls.Add(_taskHint);
+            _taskHint.BringToFront();
+            ApplyTaskHint();
             _pageTasks.Controls.Add(_taskBox);
 
             _btnAddTask = new FlatButton { Text = "＋", Bounds = new Rectangle(348, 2, 40, 38), TextSize = 20f };
@@ -4285,6 +4351,13 @@ namespace DesktopNotes
             {
                 var cp = base.CreateParams;
                 cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED：整窗离屏合成，拖动缩放时不再残留旧画面
+                // 无边框窗口默认是 WS_POPUP，任务栏按钮只有「恢复」没有「再点一次最小化」。
+                // 补上最小化框与系统菜单样式位，恢复标准窗口的任务栏切换行为（外观仍是自绘无边框）。
+                cp.Style |= 0x00020000;   // WS_MINIMIZEBOX
+                cp.Style |= 0x00080000;   // WS_SYSMENU
+                // 只有带 WS_THICKFRAME，系统才会按 WM_NCHITTEST 返回的边缘码真正拖动缩放；
+                // 这个样式会带来 8px 非客户区，配合下面的 WM_NCCALCSIZE 处理让客户区仍铺满整窗。
+                cp.Style |= 0x00040000;   // WS_THICKFRAME
                 return cp;
             }
         }
@@ -4323,7 +4396,15 @@ namespace DesktopNotes
         protected override void WndProc(ref Message m)
         {
             const int WM_NCHITTEST = 0x84;
-            if (m.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
+            const int WM_NCCALCSIZE = 0x83;
+            // 加了 WS_THICKFRAME 后系统会算 8px 非客户区，这里直接放行整块矩形，
+            // 让客户区依旧铺满整个窗口，界面布局尺寸不变。
+            if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal && !_collapsed)
             {
                 base.WndProc(ref m);
                 if ((int)m.Result == 1)
@@ -4376,7 +4457,8 @@ namespace DesktopNotes
             int hh = Math.Max(80, h - hostTop - edge);
 
             // 顶栏：展开和收成胶囊用同一套比例——图标 28、上左下留白 10、按钮垂直居中
-            _titleBar.Bounds = new Rectangle(edge, edge, hw, 40);
+            // 收起时顶栏高度要让出底部 8px 边框带，否则会盖住窗口底边那条线
+            _titleBar.Bounds = new Rectangle(edge, edge, hw, _collapsed ? Math.Max(24, h - edge * 2) : 40);
             int iy = CapPad - edge;              // 图标在标题栏里的 y（窗口里是 10）
             int by = (CapH - 26) / 2 - edge;     // 按钮在标题栏里的 y（窗口里是 11）
             int ax = CapPad - edge;
@@ -4555,12 +4637,50 @@ namespace DesktopNotes
                     }
                     catch { }
                 };
+
+                // 视频通话信令（来电 / 接听 / 拒绝 / 挂断 / 换画面）
+                _lan.VideoSignal += (peer, kind, id, mode) =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                            BeginInvoke(new Action(() => VideoHub.OnSignal(peer, kind, id, mode)));
+                    }
+                    catch { }
+                };
+
+                // 画面流（TCP）：对方连过来送画面。必须在这个线程里同步读完，不能扔回 UI 线程
+                _lan.VideoStream += (peer, id, ns) =>
+                {
+                    try { VideoHub.OnVideoStream(peer, id, ns); } catch { }
+                };
+
+                VideoHub.Svc = _lan;
+                VideoHub.Owner = this;
+                VideoHub.Finished += (peer, line) =>
+                {
+                    try
+                    {
+                        string k = (peer.Name ?? "") + "@" + (peer.Ip ?? "");
+                        var msg = new ChatMsg { Kind = "sys", Text = line, Time = "" };
+                        ChatForm f;
+                        if (_chats.TryGetValue(k, out f) && f != null && !f.IsDisposed) f.Receive(msg);
+                        else ChatStore.Add(k, msg);
+                    }
+                    catch { }
+                };
             }
             else
             {
                 _lan.Nick = _cfg.LanNick;
                 CallHub.Svc = _lan;
                 CallHub.Owner = this;
+                _lan.VideoStream += (peer, id, ns) =>
+                {
+                    try { VideoHub.OnVideoStream(peer, id, ns); } catch { }
+                };
+                VideoHub.Svc = _lan;
+                VideoHub.Owner = this;
             }
 
             if (!_lan.Running && !_lan.Start())
@@ -4600,6 +4720,7 @@ namespace DesktopNotes
 
         private void OpenLanChat(LanPeer p)
         {
+            Perms.EnsureAll();          // 顺手把摄像头/麦克风/防火墙权限都打通
             if (p == null) return;
             // 从消息里带进来的 peer 没有头像，换成在线列表里的那一份
             if (_lan != null)
@@ -4622,7 +4743,8 @@ namespace DesktopNotes
             _chats[key] = f;
 
             var r = RectangleToScreen(ClientRectangle);
-            f.Location = new Point(r.Right + 8, Math.Max(0, r.Top));
+            // 直接在主程序的位置弹出，避免主窗贴屏幕右侧时还要手动拖动新窗口
+            f.Location = new Point(r.Left, r.Top);
             f.Show(this);
         }
 
@@ -4851,7 +4973,66 @@ namespace DesktopNotes
             TopMost = on;
             _cfg.Topmost = on;
             if (_sticker != null && !_sticker.IsDisposed) _sticker.SetTop(on);
+            // 宠物的置顶由它自己的右键菜单「总在前端」控制，不跟随这里
             SaveConfig();
+        }
+
+        // ---------------- 桌面宠物 ----------------
+        private PetForm _pet;
+
+        private void ApplyPet()
+        {
+            if (!_cfg.Pet)
+            {
+                ClosePet();
+                return;
+            }
+            if (_pet != null && !_pet.IsDisposed) return;
+
+            _pet = new PetForm();
+            _pet.OnMoved = (x, y) =>
+            {
+                _cfg.PetX = x;
+                _cfg.PetY = y;
+                _cfg.PetHasPos = true;
+                SaveConfig();
+            };
+            _pet.OnHideRequested = () =>
+            {
+                _cfg.Pet = false;
+                SaveConfig();
+                ClosePet();
+            };
+            _pet.OnTopChanged = (on) =>
+            {
+                _cfg.PetTop = on;
+                SaveConfig();
+            };
+            _pet.OnSoundChanged = (on) =>
+            {
+                _cfg.PetSound = on;
+                SaveConfig();
+            };
+            _pet.OnMelodyChanged = (idx) =>
+            {
+                _cfg.PetMelody = idx;
+                SaveConfig();
+            };
+            _pet.SetAlwaysTop(_cfg.PetTop);
+            _pet.SetSound(_cfg.PetSound);
+            _pet.SetMelody(_cfg.PetMelody);
+            _pet.Show();
+
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            int x = _cfg.PetHasPos ? _cfg.PetX : wa.Right - _pet.Width - 40;
+            int y = _cfg.PetHasPos ? _cfg.PetY : wa.Bottom - _pet.Height - 10;
+            _pet.MoveTo(x, y);
+        }
+
+        private void ClosePet()
+        {
+            if (_pet != null && !_pet.IsDisposed) _pet.Close();
+            _pet = null;
         }
 
         // ---------------- 桌面贴纸 ----------------
@@ -4923,7 +5104,24 @@ namespace DesktopNotes
             }
             if ((DateTime.Now - _popupClosedAt).TotalMilliseconds < 250) return;
 
-            var p = new SettingsPopup { TopmostOn = TopMost, StickerOn = _cfg.Sticker, AutoStartOn = Startup.IsOn(), TopMost = true };
+            var p = new SettingsPopup { TopmostOn = TopMost, StickerOn = _cfg.Sticker, PetOn = _cfg.Pet, AutoStartOn = Startup.IsOn(), TopMost = true };
+            p.OnPetToggled = () =>
+            {
+                _cfg.Pet = p.PetOn;
+                SaveConfig();
+                ApplyPet();
+                p.SuppressClose = true;
+                p.TopMost = true;
+                p.Activate();
+                var t3 = new System.Windows.Forms.Timer { Interval = 500 };
+                t3.Tick += (s2, e2) =>
+                {
+                    t3.Stop();
+                    t3.Dispose();
+                    if (p != null && !p.IsDisposed) p.SuppressClose = false;
+                };
+                t3.Start();
+            };
             p.OnStickerToggled = () =>
             {
                 ApplySticker();
@@ -4991,7 +5189,7 @@ namespace DesktopNotes
             {
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = "https://pan.quark.cn/s/388861dd3ce4",
+                    FileName = "https://github.com/BH1HOE/Deskro/releases",
                     UseShellExecute = true
                 });
             }
@@ -5470,6 +5668,28 @@ namespace DesktopNotes
         }
 
         // ---------------- 待办 ----------------
+        // 输入框为空且未聚焦时露出提示文字
+        private void ApplyTaskHint()
+        {
+            if (_taskHint == null || _taskInput == null) return;
+            bool empty = string.IsNullOrEmpty(_taskInput.Text);
+            _taskHint.Visible = empty && !_taskInput.Focused;
+        }
+
+        // 点击除输入框以外的任何地方，都把焦点移给隐藏的焦点接收器
+        private void HookFocusClear(Control root)
+        {
+            foreach (Control c in root.Controls)
+            {
+                if (c == _taskBox || c == _taskInput || c == _taskHint || c == _focusSink) continue;
+                c.MouseDown += (s, e) =>
+                {
+                    if (_taskInput != null && _taskInput.Focused && _focusSink != null) _focusSink.Focus();
+                };
+                HookFocusClear(c);
+            }
+        }
+
         private void AddTask()
         {
             var text = (_taskInput.Text ?? "").Trim();
@@ -5479,10 +5699,30 @@ namespace DesktopNotes
             if (_remindChip == null || !_remindChip.Checked)
             {
                 var q = QuickText.TryParse(text);
-                if (q != null) { AddQuickTask(q); return; }
+                if (q != null)
+                {
+                    // 只说了「每月10号」没说几点 → 用上面那行时间框里的时间（默认 09:00）
+                    if (!q.HasTime)
+                    {
+                        int fh = 9, fm = 0;
+                        if (_taskTime != null && !_taskTime.TryGet(out fh, out fm)) { fh = 9; fm = 0; }
+                        q.Hour = fh;
+                        q.Min = fm;
+                        q.HasTime = true;
+                    }
+                    AddQuickTask(q);
+                    return;
+                }
             }
 
             bool remind = _remindChip != null && _remindChip.Checked;
+
+            // 下面在下拉菜单里选了「周几 / 几号」，本身就是想设提醒，不用再单独点「提醒」开关
+            if (!remind && _taskDayMenu != null && _taskDayMenu.SelectedIndex >= 0)
+            {
+                remind = true;
+                if (_remindChip != null) { _remindChip.Checked = true; _remindChip.Invalidate(); }
+            }
             int hh = 0, mm = 0;
             List<int> days = null;
             int monthDay = 0;
@@ -6609,3 +6849,6 @@ namespace DesktopNotes
         }
     }
 }
+
+
+

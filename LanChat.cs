@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -22,6 +22,7 @@ namespace DesktopNotes
         public string FilePath { get; set; } = "";
         public long FileSize { get; set; }
         public int Dur { get; set; }
+        public string Mode { get; set; } = "cam";   // 视频通话画面来源：cam / screen
         public string Time { get; set; } = "";
     }
 
@@ -425,6 +426,10 @@ namespace DesktopNotes
         private ChatView _view;
         private TextBox _input;
         private Label _ph;
+        private Panel _bar;
+        private Label _nameLb;
+        private IconBtn _close;
+        private Panel _card;
         private PillButton _mic;
         private Recorder _rec;
         private System.Windows.Forms.Timer _recTimer;
@@ -449,14 +454,14 @@ namespace DesktopNotes
             DoubleBuffered = true;
             Font = Theme.FR(14f);
             ClientSize = new Size(392, 520);
-            MinimumSize = new Size(320, 380);
+            MinimumSize = new Size(380, 380);
 
             BuildUi();
         }
 
         private void BuildUi()
         {
-            var bar = new Panel { BackColor = Theme.Bg, Bounds = new Rectangle(1, 1, ClientSize.Width - 2, 44) };
+            _bar = new Panel { BackColor = Theme.Bg, Bounds = new Rectangle(1, 1, ClientSize.Width - 2, 44) };
             // 整个顶部栏（含头像、昵称文字）都能按住拖动窗口；
             // 之前只给 Panel 自己挂了拖动，鼠标落在头像/昵称这些子控件上就没反应
             MouseEventHandler dragBar = (s, e) =>
@@ -465,8 +470,8 @@ namespace DesktopNotes
                 ReleaseCapture();
                 SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
             };
-            bar.MouseDown += dragBar;
-            Controls.Add(bar);
+            _bar.MouseDown += dragBar;
+            Controls.Add(_bar);
 
             var av = new PictureBox { Bounds = new Rectangle(14, 10, 26, 26), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Theme.Bg };
             if (_peer.Avatar != null) av.Image = _peer.Avatar;
@@ -483,24 +488,24 @@ namespace DesktopNotes
                 }
                 av.Image = bmp;
             }
-            bar.Controls.Add(av);
+            _bar.Controls.Add(av);
             av.MouseDown += dragBar;
 
-            var name = new Label
+            _nameLb = new Label
             {
                 Text = _peer.Name ?? "",
                 ForeColor = Theme.TextColor,
                 Font = Theme.F(15f, FontStyle.Bold),
                 BackColor = Theme.Bg,
-                Bounds = new Rectangle(47, 11, bar.Width - 94, 22),
+                Bounds = new Rectangle(47, 11, _bar.Width - 94, 22),
                 AutoEllipsis = true
             };
-            bar.Controls.Add(name);
-            name.MouseDown += dragBar;
+            _bar.Controls.Add(_nameLb);
+            _nameLb.MouseDown += dragBar;
 
-            var close = new IconBtn("✕", 13f) { Bounds = new Rectangle(bar.Width - 34, 9, 26, 26) };
-            close.Click += (s, e) => Close();
-            bar.Controls.Add(close);
+            _close = new IconBtn("✕", 13f) { Bounds = new Rectangle(_bar.Width - 34, 9, 26, 26) };
+            _close.Click += (s, e) => Close();
+            _bar.Controls.Add(_close);
 
             _view = new ChatView { Bounds = new Rectangle(1, 45, ClientSize.Width - 2, ClientSize.Height - 45 - 128) };
             _view.ActionClicked += (kind, path) =>
@@ -512,17 +517,17 @@ namespace DesktopNotes
             Controls.Add(_view);
 
             // 输入区
-            var card = new Panel { BackColor = Theme.Card, Bounds = new Rectangle(10, ClientSize.Height - 124, ClientSize.Width - 20, 112) };
-            card.Resize += (s, e) =>
+            _card = new Panel { BackColor = Theme.Card, Bounds = new Rectangle(10, ClientSize.Height - 124, ClientSize.Width - 20, 112) };
+            _card.Resize += (s, e) =>
             {
                 try
                 {
-                    using (var p = Gfx.Round(new Rectangle(0, 0, card.Width, card.Height), 12))
-                        card.Region = new Region(p);
+                    using (var p = Gfx.Round(new Rectangle(0, 0, _card.Width, _card.Height), 12))
+                        _card.Region = new Region(p);
                 }
                 catch { }
             };
-            Controls.Add(card);
+            Controls.Add(_card);
 
             _input = new TextBox
             {
@@ -531,7 +536,7 @@ namespace DesktopNotes
                 BackColor = Theme.Card,
                 ForeColor = Theme.TextColor,
                 Font = Theme.F(14f, FontStyle.Regular),
-                Bounds = new Rectangle(12, 10, card.Width - 24, 56),
+                Bounds = new Rectangle(12, 10, _card.Width - 24, 56),
                 ScrollBars = ScrollBars.None
             };
             _input.KeyDown += (s, e) =>
@@ -543,7 +548,7 @@ namespace DesktopNotes
                 }
             };
             _input.TextChanged += (s, e) => UpdatePh();
-            card.Controls.Add(_input);
+            _card.Controls.Add(_input);
 
             _ph = new Label
             {
@@ -551,39 +556,55 @@ namespace DesktopNotes
                 ForeColor = Theme.Dim,
                 Font = Theme.F(13f, FontStyle.Regular),
                 BackColor = Theme.Card,
-                Bounds = new Rectangle(16, 12, card.Width - 32, 20),
+                Bounds = new Rectangle(16, 12, _card.Width - 32, 20),
                 AutoEllipsis = true,
                 Enabled = false
             };
             _ph.Click += (s, e) => _input.Focus();
-            card.Controls.Add(_ph);
+            _card.Controls.Add(_ph);
             _ph.BringToFront();
 
-            var fileBtn = new PillButton { Text = "传文件", Bounds = new Rectangle(10, 76, 58, 24) };
+            var fileBtn = new PillButton { Text = "文件", Bounds = new Rectangle(6, 76, 44, 24) };
             fileBtn.Click += (s, e) => SendFile();
-            card.Controls.Add(fileBtn);
+            _card.Controls.Add(fileBtn);
 
-            _mic = new PillButton { Text = "发语音", Bounds = new Rectangle(76, 76, 58, 24) };
+            _mic = new PillButton { Text = "语音", Bounds = new Rectangle(56, 76, 44, 24) };
             _mic.Click += (s, e) => ToggleVoice();
-            card.Controls.Add(_mic);
+            _card.Controls.Add(_mic);
 
-            var callBtn = new PillButton { Text = "打电话", Bounds = new Rectangle(142, 76, 58, 24) };
+            var callBtn = new PillButton { Text = "电话", Bounds = new Rectangle(106, 76, 44, 24) };
             callBtn.Click += (s, e) =>
             {
                 if (CallHub.Svc == null) { ShowTip("内部通讯还没启动，先在主界面打开局域网互传"); return; }
                 CallHub.Start(_peer);
             };
-            card.Controls.Add(callBtn);
+            _card.Controls.Add(callBtn);
 
-            var send = new FlatButton { Text = "发送", TextSize = 13f, Bounds = new Rectangle(card.Width - 78, 74, 66, 28) };
-            send.Click += (s, e) => SendText();
-            card.Controls.Add(send);
-
-            card.Resize += (s, e) =>
+            var videoBtn = new PillButton { Text = "视频", Bounds = new Rectangle(156, 76, 44, 24) };
+            videoBtn.Click += (s, e) =>
             {
-                send.Left = card.Width - 78;
-                _input.Width = card.Width - 24;
-                _ph.Width = card.Width - 32;
+                if (VideoHub.Svc == null) { ShowTip("内部通讯还没启动，先在主界面打开局域网互传"); return; }
+                VideoHub.Start(_peer, "cam");
+            };
+            _card.Controls.Add(videoBtn);
+
+            var rcBtn = new PillButton { Text = "远程", Bounds = new Rectangle(206, 76, 44, 24) };
+            rcBtn.Click += (s, e) =>
+            {
+                if (VideoHub.Svc == null) { ShowTip("内部通讯还没启动，先在主界面打开局域网互传"); return; }
+                VideoHub.Start(_peer, "screen");
+            };
+            _card.Controls.Add(rcBtn);
+
+            var send = new FlatButton { Text = "发送", TextSize = 13f, Bounds = new Rectangle(_card.Width - 78, 74, 66, 28) };
+            send.Click += (s, e) => SendText();
+            _card.Controls.Add(send);
+
+            _card.Resize += (s, e) =>
+            {
+                send.Left = _card.Width - 78;
+                _input.Width = _card.Width - 24;
+                _ph.Width = _card.Width - 32;
                 _view.Height = Math.Max(80, ClientSize.Height - 45 - 128);
                 _view.Width = ClientSize.Width - 2;
             };
@@ -595,6 +616,15 @@ namespace DesktopNotes
         {
             if (_ph == null) return;
             _ph.Visible = _input.TextLength == 0 && _rec == null;
+        }
+
+        // 点「视频」先问一句发什么画面
+        private void OpenVideoMenu(Control anchor)
+        {
+            var m = new ContextMenuStrip { ShowImageMargin = false };
+            m.Items.Add("用摄像头", null, (s, e) => VideoHub.Start(_peer, "cam"));
+            m.Items.Add("共享我的屏幕", null, (s, e) => VideoHub.Start(_peer, "screen"));
+            m.Show(anchor, new Point(0, anchor.Height + 2));
         }
 
         // 临时提示：借输入框上方的占位文字显示，2.6 秒后自己还原
@@ -846,12 +876,60 @@ namespace DesktopNotes
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            using (var p = Gfx.Round(new Rectangle(0, 0, Width, Height), 12))
-                Region = new Region(p);
-            _view.Height = Math.Max(80, ClientSize.Height - 45 - 128);
-                _view.Width = ClientSize.Width - 2;
+            DoLayout();
             UpdatePh();
             _input.Focus();
+        }
+
+        // 无边框窗口的缩放：自己答 WM_NCHITTEST，让四条边和四个角都能拖
+        private const int WM_NCHITTEST = 0x0084;
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != WM_NCHITTEST) return;
+            if ((int)m.Result != 1) return;                 // 客户区才继续判断
+
+            long lp = m.LParam.ToInt64();
+            int sx = (short)(lp & 0xFFFF);
+            int sy = (short)((lp >> 16) & 0xFFFF);
+            var pt = PointToClient(new Point(sx, sy));
+
+            const int G = 6;                                 // 边框能抓的范围
+            bool l = pt.X <= G, r = pt.X >= ClientSize.Width - G;
+            bool t = pt.Y <= G, b = pt.Y >= ClientSize.Height - G;
+
+            if (t && l) m.Result = (IntPtr)13;               // HTTOPLEFT
+            else if (t && r) m.Result = (IntPtr)14;          // HTTOPRIGHT
+            else if (b && l) m.Result = (IntPtr)16;          // HTBOTTOMLEFT
+            else if (b && r) m.Result = (IntPtr)17;          // HTBOTTOMRIGHT
+            else if (l) m.Result = (IntPtr)10;               // HTLEFT
+            else if (r) m.Result = (IntPtr)11;               // HTRIGHT
+            else if (t) m.Result = (IntPtr)12;               // HTTOP
+            else if (b) m.Result = (IntPtr)15;               // HTBOTTOM
+        }
+
+        private void DoLayout()
+        {
+            if (_bar == null) return;
+            using (var p = Gfx.Round(new Rectangle(0, 0, Width, Height), 12))
+                Region = new Region(p);
+
+            _bar.Width = ClientSize.Width - 2;
+            _nameLb.Width = Math.Max(40, _bar.Width - 94);
+            _close.Left = _bar.Width - 34;
+
+            _view.Width = ClientSize.Width - 2;
+            _view.Height = Math.Max(80, ClientSize.Height - 45 - 128);
+
+            _card.Top = ClientSize.Height - 124;
+            _card.Width = ClientSize.Width - 20;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            DoLayout();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -863,3 +941,9 @@ namespace DesktopNotes
         }
     }
 }
+
+
+
+
+
+

@@ -7,6 +7,13 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyName>DesktopNotes</AssemblyName>
     <RootNamespace>DesktopNotes</RootNamespace>
+    <Version>1.0.2</Version>
+    <AssemblyVersion>1.0.2.0</AssemblyVersion>
+    <FileVersion>1.0.2.0</FileVersion>
+    <Product>桌小强</Product>
+    <AssemblyTitle>桌小强</AssemblyTitle>
+    <Company>优选软件库</Company>
+    <Copyright>Copyright © 2026 优选软件库</Copyright>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
@@ -15,8 +22,24 @@
     <EmbeddedResource Include="rec_start.png" />
     <EmbeddedResource Include="rec_stop.png" />
     <EmbeddedResource Include="lan.png" />
+    <EmbeddedResource Include="pet_base.png" />
+    <EmbeddedResource Include="pet_tap.png" />
+    <EmbeddedResource Include="pet_eye_l.png" />
+    <EmbeddedResource Include="pet_eye_r.png" />
+    <EmbeddedResource Include="pet_eye_u.png" />
+    <EmbeddedResource Include="pet_eye_d.png" />
+    <EmbeddedResource Include="pet_eye_ul.png" />
+    <EmbeddedResource Include="pet_eye_ur.png" />
+    <EmbeddedResource Include="pet_eye_dl.png" />
+    <EmbeddedResource Include="pet_eye_dr.png" />
+    <EmbeddedResource Include="pet_eye_b.png" />
+    <EmbeddedResource Include="pet_paw_l.png" />
+    <EmbeddedResource Include="pet_paw_r.png" />
+    <EmbeddedResource Include="pet_arm_r.png" />
+    <EmbeddedResource Include="pet_sleep.png" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
   </ItemGroup>
 </Project>
