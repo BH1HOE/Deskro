@@ -2468,6 +2468,7 @@ namespace DesktopNotes
         public bool PetOn;
         public bool AutoStartOn;
         public bool SuppressClose;
+        public string Ver = "";
 
         public Action OnTopmostToggled;
         public Action OnStickerToggled;
@@ -2492,7 +2493,7 @@ namespace DesktopNotes
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
-            ClientSize = new Size(250, 460);
+            ClientSize = new Size(250, 500);
             BackColor = Theme.Card;
             Font = Theme.FR(14f);
             DoubleBuffered = true;
@@ -2626,6 +2627,21 @@ namespace DesktopNotes
                     using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                         g.DrawString("›", f, b, new RectangleF(r.Right - 26, r.Y, 20, r.Height), sf);
                 }
+            }
+
+            // 底部居中：Deskro + 版本号
+            using (var fTitle = Theme.F(14.5f, FontStyle.Bold))
+            using (var fVer = Theme.F(11f, FontStyle.Regular))
+            using (var bTitle = new SolidBrush(Theme.TextColor))
+            using (var bVer = new SolidBrush(Theme.Dim))
+            {
+                string name = "Deskro";
+                string ver = " v" + Ver;
+                float w1 = g.MeasureString(name, fTitle).Width;
+                float w2 = g.MeasureString(ver, fVer).Width;
+                float x0 = (Width - w1 - w2) / 2f;
+                g.DrawString(name, fTitle, bTitle, x0, 463);
+                g.DrawString(ver, fVer, bVer, x0 + w1, 467);
             }
         }
     }
@@ -3866,7 +3882,18 @@ namespace DesktopNotes
 
         // ---------------- 滚动通告（远程推送） ----------------
         // 程序版本号：发布新版时改这里，同时把 notice.json 里的 ver 也往上加
-        private const string AppVer = "1.0.2";
+        private const string AppVer = "1.0.5";
+        // 云端最新版 exe 的直链：每次发版往同一个地址覆盖上传即可。
+        // 也可以不填这里，改在 notice.json 里加 "exe":"https://…/桌小强.exe" 字段，程序优先用它。
+        // GitHub 的 releases/latest/download/ 是永久固定地址：只要每次发版的 asset 名固定为 Deskro.exe，
+        // 不管发多少版本，这个 URL 永远指向最新版，不需要每次改地址。
+        // 国内直连 GitHub 实测只有 100KB/s 左右，57MB 要八九分钟还容易断，所以加速镜像排前面。
+        private static readonly string[] UpdateExeUrls =
+        {
+            "https://ghfast.top/https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe",
+            "https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe"
+        };
+        private bool _updating;
         // 远程通告地址，按顺序尝试，前面失败就退到下一个
         private static readonly string[] NoticeUrls = new string[]
         {
@@ -3956,6 +3983,7 @@ namespace DesktopNotes
             _ready = true;
 
             InitNotice();
+            ThreadPool.QueueUserWorkItem(_ => CleanupAfterUpdate());
             RefreshFocusLabel();
             if (_cfg.Sticker)
             {
@@ -3997,7 +4025,9 @@ namespace DesktopNotes
                 if (_sticker != null && !_sticker.IsDisposed) _sticker.Close();
                 if (_pet != null && !_pet.IsDisposed) _pet.Close();
                 SettlePendingFile();
-                SaveAll();
+                // 在线升级换代时 exe 已被改名，运行时再去加载没用到过的程序集会失败，
+                // 所以升级路径在上游已经存过盘，这里不再重复保存，也不让保存异常冒到退出流程
+                if (!_updating) { try { SaveAll(); } catch { } }
             };
         }
 
@@ -5224,7 +5254,7 @@ namespace DesktopNotes
             }
             if ((DateTime.Now - _popupClosedAt).TotalMilliseconds < 250) return;
 
-            var p = new SettingsPopup { TopmostOn = TopMost, StickerOn = _cfg.Sticker, PetOn = _cfg.Pet, AutoStartOn = Startup.IsOn(), TopMost = true };
+            var p = new SettingsPopup { TopmostOn = TopMost, StickerOn = _cfg.Sticker, PetOn = _cfg.Pet, AutoStartOn = Startup.IsOn(), TopMost = true, Ver = AppVer };
             p.OnPetToggled = () =>
             {
                 _cfg.Pet = p.PetOn;
@@ -5282,7 +5312,7 @@ namespace DesktopNotes
             };
             p.OnPickBg = () => PickColor(true, p);
             p.OnPickText = () => PickColor(false, p);
-            p.OnUpdate = () => OpenUpdatePage();
+            p.OnUpdate = () => StartOnlineUpdate();
             p.OnBackup = () => ShowBackupDialog();
             p.OnReward = () => ShowReward();
             p.OnAvatar = () => ChangeAvatar();
@@ -5317,6 +5347,384 @@ namespace DesktopNotes
             {
                 MessageBox.Show(this, "打开更新页面失败：" + ex.Message, "提示");
             }
+        }
+
+        // ---------------- 在线升级 ----------------
+        // 网络类失败的专用异常：弹窗只给一句"网络繁忙"，不暴露技术细节
+        private class UpdateNetException : Exception
+        {
+            public UpdateNetException(string m) : base(m) { }
+        }
+
+        // 排障用：只有 %TEMP%\deskro_updlog_on 存在时才写日志，正式使用不落盘
+        private static void UL(string s)
+        {
+            try
+            {
+                string dir = Path.GetTempPath();
+                if (!File.Exists(Path.Combine(dir, "deskro_updlog_on"))) return;
+                File.AppendAllText(Path.Combine(dir, "updlog.txt"),
+                    DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s + "\r\n");
+            }
+            catch { }
+        }
+
+        // 点「检查更新」后：读云端版本号 → 有新版就下载 exe → 校验 → 替换自身 → 自动重启
+        private void StartOnlineUpdate()
+        {
+            if (_updating) return;
+            _updating = true;
+
+            var dlg = new UpdateProgressDialog();
+            dlg.Show(this);
+            ThreadPool.QueueUserWorkItem(_ => RunUpdate(dlg));
+        }
+
+        private void RunUpdate(UpdateProgressDialog dlg)
+        {
+            string pkg = Path.Combine(Path.GetTempPath(), "DeskroUpdate", "Deskro_new.exe");
+            string err = null;
+            bool netErr = false;
+            try
+            {
+                UL("== RunUpdate 开始, AppVer=" + AppVer);
+                dlg.Report("正在检查新版本…", 3);
+
+                string body = null, ver = "", exeUrl = "";
+                foreach (string u in NoticeUrls)
+                {
+                    try
+                    {
+                        using (var hc = new HttpClient())
+                        {
+                            hc.Timeout = TimeSpan.FromSeconds(6);
+                            string url = u + (u.Contains("?") ? "&" : "?") + "t=" + DateTime.Now.Ticks;
+                            var t = hc.GetStringAsync(url);
+                            if (!t.Wait(6000)) continue;
+                            body = t.Result;
+                        }
+                        if (!string.IsNullOrWhiteSpace(body)) break;
+                    }
+                    catch { body = null; }
+                }
+
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    string t1, u1;
+                    ParseNotice(body, out t1, out u1, out ver);
+                    try
+                    {
+                        using (var doc = JsonDocument.Parse(body))
+                        {
+                            JsonElement e;
+                            if (doc.RootElement.TryGetProperty("exe", out e) && e.ValueKind == JsonValueKind.String)
+                                exeUrl = (e.GetString() ?? "").Trim();
+                        }
+                    }
+                    catch { }
+                }
+
+                // 两个版本通道都拿不到内容，说明是网络问题，不该让用户看到技术报错
+                if (string.IsNullOrWhiteSpace(body))
+                    throw new UpdateNetException("拿不到版本信息");
+
+                // 下载候选：notice.json 里给的 exe 优先，其次是内置的固定地址（GitHub latest + 国内镜像）
+                var targets = new List<string>();
+                if (!string.IsNullOrWhiteSpace(exeUrl)) targets.Add(exeUrl);
+                targets.AddRange(UpdateExeUrls);
+                UL("notice ver=[" + ver + "] exe=[" + exeUrl + "] 候选=" + string.Join(" | ", targets));
+
+                Version nv, cv;
+                if (Version.TryParse(ver, out nv) && Version.TryParse(AppVer, out cv) && nv <= cv)
+                {
+                    ReportLatest(dlg);
+                    return;
+                }
+
+                if (targets.Count == 0)
+                {
+                    // 还没配下载地址：退回原来的「打开发布页」方式
+                    dlg.CloseSafe();
+                    BeginInvoke(new Action(() =>
+                    {
+                        _updating = false;
+                        OpenUpdatePage();
+                    }));
+                    return;
+                }
+
+                dlg.Report("正在下载新版本…", 6);
+                string dir = Path.GetDirectoryName(pkg);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(pkg)) File.Delete(pkg);
+                DownloadUpdate(targets, pkg, dlg);
+
+                dlg.Report("正在校验安装包…", 92);
+
+                string newVer = "";
+                try { newVer = FileVersionInfo.GetVersionInfo(pkg).FileVersion ?? ""; } catch { }
+                Version a1, b1;
+                if (Version.TryParse(newVer, out a1) && Version.TryParse(AppVer, out b1) && a1 <= b1)
+                {
+                    ReportLatest(dlg);
+                    return;
+                }
+
+                dlg.Report("正在重启以完成更新…", 97);
+                ApplyUpdate(pkg);
+            }
+            catch (UpdateNetException nex)
+            {
+                netErr = true;
+                UL("网络类失败：" + nex.Message);
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                UL("RunUpdate 失败 " + ex.GetType().Name + " : " + ex.Message + " || " + ex.StackTrace);
+            }
+
+            if (netErr || err != null)
+            {
+                dlg.CloseSafe();
+                BeginInvoke(new Action(() =>
+                {
+                    _updating = false;
+                    if (netErr)
+                    {
+                        MessageBox.Show(this,
+                            "网络繁忙，请稍后再试。\r\n\r\n如果多次失败，可以点击通知栏手动下载。",
+                            "软件更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    else
+                    {
+                        MessageBox.Show(this,
+                            "更新失败：" + err + "\r\n\r\n可以稍后再试，或到发布页手动下载。",
+                            "软件更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }));
+            }
+        }
+
+        private void ReportLatest(UpdateProgressDialog dlg)
+        {
+            dlg.CloseSafe();
+            BeginInvoke(new Action(() =>
+            {
+                _updating = false;
+                MessageBox.Show(this, "当前已是最新版本 v" + AppVer, "软件更新",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }));
+        }
+
+        // 多个候选地址依次尝试，每个地址失败再重试一次；任意一个拿到完整 exe 就停
+        private void DownloadUpdate(IEnumerable<string> urls, string path, UpdateProgressDialog dlg)
+        {
+            string lastErr = "未知原因";
+            foreach (string url in urls)
+            {
+                for (int attempt = 1; attempt <= 2; attempt++)
+                {
+                    try
+                    {
+                        UL("尝试 " + url.Substring(0, Math.Min(60, url.Length)) + " 第" + attempt + "次");
+                        if (File.Exists(path)) File.Delete(path);
+                        DownloadOne(url, path, dlg, attempt);
+                        bool ok = IsValidExe(path);
+                        UL("下载完成 有效=" + ok + " 大小=" + (File.Exists(path) ? new FileInfo(path).Length : -1));
+                        if (ok) return;
+                        lastErr = "下载到的文件不完整";
+                    }
+                    catch (Exception ex)
+                    {
+                        UL("异常 " + ex.GetType().Name + " : " + ex.Message);
+                        lastErr = ex.Message;
+                        try { if (File.Exists(path)) File.Delete(path); } catch { }
+                    }
+                    try { Thread.Sleep(1200); } catch { }
+                }
+            }
+            throw new UpdateNetException("下载失败：" + lastErr);
+        }
+
+        private void DownloadOne(string url, string path, UpdateProgressDialog dlg, int attempt)
+        {
+            using (var hc = new HttpClient())
+            {
+                // 单个线路给 6 分钟：57MB 走镜像一般 2 分钟内，直连慢时也不至于无限等
+                hc.Timeout = TimeSpan.FromMinutes(6);
+                hc.DefaultRequestHeaders.UserAgent.ParseAdd("Deskro-Updater/1.0");
+                using (var resp = hc.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).Result)
+                {
+                    resp.EnsureSuccessStatusCode();
+                    long total = resp.Content.Headers.ContentLength ?? -1;
+                    using (var st = resp.Content.ReadAsStreamAsync().Result)
+                    using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        var buf = new byte[131072];
+                        long got = 0;
+                        int n, last = -1;
+                        while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            fs.Write(buf, 0, n);
+                            got += n;
+                            int pct = total > 0 ? (int)(6 + got * 84 / total) : 50;
+                            if (pct != last)
+                            {
+                                last = pct;
+                                string mb = (got / 1048576.0).ToString("0.0");
+                                string head = attempt > 1 ? "正在重新下载… " : "正在下载新版本… ";
+                                string txt = total > 0
+                                    ? head + (got * 100 / total) + "%（" + mb + " MB）"
+                                    : head + mb + " MB";
+                                dlg.Report(txt, pct);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool IsValidExe(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.Length < 5 * 1024 * 1024) return false;
+                using (var fs = File.OpenRead(path))
+                {
+                    int a = fs.ReadByte(), b = fs.ReadByte();
+                    return a == 'M' && b == 'Z';
+                }
+            }
+            catch { return false; }
+        }
+
+        // 替换正在运行的自己：先把自身改名 .old，再放入新版，最后拉起新进程退出自己。
+        // 运行中的 exe 允许改名，这是 Windows 上最稳的自更新方式，不需要外部脚本。
+        private void ApplyUpdate(string pkg)
+        {
+            string self = Application.ExecutablePath;
+            string dir = Path.GetDirectoryName(self);
+            string staged = Path.Combine(dir, "update_new.exe");
+            string old = self + ".old";
+
+            // 先把数据存盘：下面一要改 exe 的名字，single-file 运行时就可能再也加载不到新程序集
+            try { SaveAll(); UL("A0 数据已保存"); } catch (Exception ex) { UL("A0 保存失败 " + ex.Message); }
+
+            UL("A1 ApplyUpdate self=" + self);
+
+            try
+            {
+                if (File.Exists(staged)) File.Delete(staged);
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("程序目录里有旧的临时文件删不掉，" + ex.Message);
+            }
+
+            try
+            {
+                File.Copy(pkg, staged, true);
+                UL("A2 已写入 staged");
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("新版本写入程序目录失败，" + ex.Message);
+            }
+
+            try { if (File.Exists(old)) File.Delete(old); } catch { }
+
+            if (File.Exists(old))
+            {
+                // 上一版的 .old 还被占用（通常是刚退出的进程没释放），换个名字避让
+                old = self + "." + DateTime.Now.ToString("HHmmss") + ".old";
+                try { if (File.Exists(old)) File.Delete(old); } catch { }
+            }
+
+            try
+            {
+                File.Move(self, old);
+                UL("A3 旧版改名完成 -> " + old);
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(staged)) File.Delete(staged); } catch { }
+                UL("A3 改名失败 " + ex.Message);
+                throw new Exception("旧版本改名失败（可能被杀毒软件锁定），" + ex.Message);
+            }
+
+            try
+            {
+                File.Move(staged, self);
+                UL("A4 新版已就位");
+            }
+            catch (Exception ex)
+            {
+                try { File.Move(old, self); } catch { }
+                try { if (File.Exists(staged)) File.Delete(staged); } catch { }
+                UL("A4 就位失败 " + ex.Message);
+                throw new Exception("新版本就位失败（可能被杀毒软件锁定），" + ex.Message);
+            }
+
+            Process np = null;
+            try
+            {
+                np = Process.Start(new ProcessStartInfo(self) { UseShellExecute = true, WorkingDirectory = dir });
+                UL("A5 新进程已启动 pid=" + (np != null ? np.Id.ToString() : "null"));
+            }
+            catch (Exception ex) { UL("A5 启动异常 " + ex.Message); }
+
+            if (np == null)
+            {
+                // 新版本没能起来，把旧版放回去，别让用户手里没有程序
+                try
+                {
+                    if (File.Exists(self)) File.Delete(self);
+                    File.Move(old, self);
+                }
+                catch { }
+                throw new Exception("新版本启动失败，已恢复原版本");
+            }
+
+            // 等新进程把窗口建起来再退出自己，避免两个进程抢同一个解压目录
+            try { np.WaitForInputIdle(8000); } catch { }
+            Thread.Sleep(500);
+
+            // 退出旧进程：Environment.Exit 在线程池线程上会等 CLR 收尾，可能卡住不退，
+            // 留下一个占着旧文件的实例。这里直接 Kill 自己，保证干净退出。
+            try { Application.Exit(); } catch (Exception ex) { UL("A6 退出时异常（已忽略）" + ex.GetType().Name); }
+            try { Process.GetCurrentProcess().Kill(); } catch { }
+            Environment.Exit(0);
+        }
+
+        // 新版本启动后清掉上一版的 .old 和临时安装包
+        private void CleanupAfterUpdate()
+        {
+            try
+            {
+                string self = Application.ExecutablePath;
+                string dir = Path.GetDirectoryName(self);
+                string pat = Path.GetFileName(self) + "*.old";
+                for (int i = 0; i < 20; i++)
+                {
+                    bool left = false;
+                    foreach (string f in Directory.GetFiles(dir, pat))
+                    {
+                        try { File.Delete(f); }
+                        catch { left = true; }
+                    }
+                    if (!left) break;
+                    Thread.Sleep(500);
+                }
+            }
+            catch { }
+            try
+            {
+                string tmp = Path.Combine(Path.GetTempPath(), "DeskroUpdate");
+                if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+            }
+            catch { }
         }
 
         // ---------------- 备份与恢复 ----------------
@@ -7148,7 +7556,93 @@ namespace DesktopNotes
             _history.AddRange(list);
         }
     }
+
+    // ============================ 在线升级进度框 ============================
+    internal class UpdateProgressDialog : Form
+    {
+        private readonly Label _title;
+        private readonly Label _msg;
+        private readonly ProgressBar _bar;
+
+        public UpdateProgressDialog()
+        {
+            Text = "软件更新";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            TopMost = true;
+            ClientSize = new Size(366, 134);
+            BackColor = Theme.Bg;
+            Font = Theme.F(12f, FontStyle.Regular);
+
+            _title = new Label
+            {
+                Text = "桌小强 · 更新",
+                Bounds = new Rectangle(20, 16, 326, 26),
+                ForeColor = Theme.TextColor,
+                Font = Theme.F(13f, FontStyle.Bold)
+            };
+            _msg = new Label
+            {
+                Text = "准备中…",
+                Bounds = new Rectangle(20, 48, 326, 22),
+                ForeColor = Theme.Sub
+            };
+            _bar = new ProgressBar
+            {
+                Bounds = new Rectangle(20, 80, 326, 8),
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Style = ProgressBarStyle.Continuous
+            };
+
+            Controls.Add(_title);
+            Controls.Add(_msg);
+            Controls.Add(_bar);
+        }
+
+        public void Report(string msg, int pct)
+        {
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed) return;
+                    _msg.Text = msg;
+                    _bar.Value = Math.Max(0, Math.Min(100, pct));
+                }));
+            }
+            catch { }
+        }
+
+        public void CloseSafe()
+        {
+            try
+            {
+                if (IsDisposed) return;
+                if (!IsHandleCreated) { Close(); return; }
+                BeginInvoke(new Action(() => { try { Close(); } catch { } }));
+            }
+            catch { }
+        }
+    }
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
