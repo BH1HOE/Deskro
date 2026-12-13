@@ -3882,7 +3882,7 @@ namespace DesktopNotes
 
         // ---------------- 滚动通告（远程推送） ----------------
         // 程序版本号：发布新版时改这里，同时把 notice.json 里的 ver 也往上加
-        private const string AppVer = "1.0.5";
+        private const string AppVer = "1.0.6";
         // 云端最新版 exe 的直链：每次发版往同一个地址覆盖上传即可。
         // 也可以不填这里，改在 notice.json 里加 "exe":"https://…/桌小强.exe" 字段，程序优先用它。
         // GitHub 的 releases/latest/download/ 是永久固定地址：只要每次发版的 asset 名固定为 Deskro.exe，
@@ -4922,20 +4922,8 @@ namespace DesktopNotes
         // ---------------- 滚动通告（远程推送） ----------------
         private void InitNotice()
         {
-            // 先拿上次的缓存顶上，界面立刻有内容，再去网上刷新
-            string cache = Path.Combine(_dataDir, "notice_cache.json");
-            if (File.Exists(cache))
-            {
-                try
-                {
-                    string body = File.ReadAllText(cache, Encoding.UTF8);
-                    string text, url, ver;
-                    ParseNotice(body, out text, out url, out ver);
-                    ApplyNotice(text, url, ver);
-                }
-                catch { }
-            }
-
+            // 启动不再先显示本地缓存，直接去网上取最新公告；
+            // 万一网络全挂，FetchNotice 会退回缓存兜底，不至于空着
             // 启动取一次，之后每 2 小时取一次，直到关闭程序
             _noticeTimer = new System.Windows.Forms.Timer { Interval = 2 * 60 * 60 * 1000 };
             _noticeTimer.Tick += (s, e) => ThreadPool.QueueUserWorkItem(_ => FetchNotice());
@@ -4964,7 +4952,11 @@ namespace DesktopNotes
                 catch { body = null; }
             }
 
-            if (string.IsNullOrWhiteSpace(body)) return;   // 全挂了就用缓存，不动界面
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                ApplyCachedNotice();   // 网络全挂时退回上次缓存，公告栏不至于空着
+                return;
+            }
 
             try { File.WriteAllText(Path.Combine(_dataDir, "notice_cache.json"), body, Encoding.UTF8); } catch { }
 
@@ -4974,6 +4966,22 @@ namespace DesktopNotes
             {
                 if (IsDisposed || !IsHandleCreated) return;
                 BeginInvoke(new Action(() => ApplyNotice(t, link, v)));
+            }
+            catch { }
+        }
+
+        // 网络取不到公告时，退回上次成功拉取的缓存，避免公告栏空白
+        private void ApplyCachedNotice()
+        {
+            try
+            {
+                string cache = Path.Combine(_dataDir, "notice_cache.json");
+                if (!File.Exists(cache)) return;
+                string body = File.ReadAllText(cache, Encoding.UTF8);
+                string text, url, ver;
+                ParseNotice(body, out text, out url, out ver);
+                if (IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(new Action(() => ApplyNotice(text, url, ver)));
             }
             catch { }
         }

@@ -68,7 +68,7 @@
 
 ## 下载
 
-到 [Releases](../../releases) 下载 `Deskro-1.0.2.zip`，解压后双击 `桌小强.exe` 运行。
+到 [Releases](../../releases) 下载 `Deskro.exe`。
 
 - Windows 10 / 11 x64，免安装，不需要单独装 .NET 运行时
 - 压缩包里是 `桌小强.exe`、`放行局域网通信.bat` 和 `使用说明.md`，请放在同一目录
