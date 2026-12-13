@@ -1636,6 +1636,8 @@ namespace DesktopNotes
     internal class AppDropPanel : FlowLayoutPanel
     {
         public string Hint = "把桌面上的快捷方式拖进来";
+        // 拖着磁贴换位置时，画一条竖线表示会插到哪里；-1 表示不显示
+        public int InsertIndex = -1;
 
         public AppDropPanel()
         {
@@ -1650,6 +1652,23 @@ namespace DesktopNotes
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (InsertIndex >= 0 && Controls.Count > 0)
+            {
+                int x, top, bottom;
+                if (InsertIndex < Controls.Count)
+                {
+                    var c = Controls[InsertIndex];
+                    x = c.Left - 4; top = c.Top + 4; bottom = c.Bottom - 4;
+                }
+                else
+                {
+                    var c = Controls[Controls.Count - 1];
+                    x = c.Right + 2; top = c.Top + 4; bottom = c.Bottom - 4;
+                }
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var b = new SolidBrush(Theme.Accent))
+                    e.Graphics.FillRectangle(b, x, top, 3, Math.Max(1, bottom - top));
+            }
             if (Controls.Count == 0)
             {
                 var g = e.Graphics;
@@ -1674,24 +1693,68 @@ namespace DesktopNotes
         public Image Icon;
         public event EventHandler Launch;
         public event EventHandler Removed;
+        // 右键：交给主窗口弹「打开文件所在位置 / 更改名称」
+        public event EventHandler MenuRequested;
 
         private bool _hover;
-        private Rectangle _rDel = new Rectangle(88, 6, 18, 18);
+        private bool _skipClick;
+        private bool _pressing;
+        private MouseButtons _downBtn;
+        private Point _down;
+        private Rectangle _rDel = new Rectangle(72, 6, 18, 18);
 
         public AppTile()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Bg;
-            Size = new Size(112, 96);
+            Size = new Size(96, 88);
             Margin = new Padding(4);
             Cursor = Cursors.Hand;
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            _rDel = new Rectangle(Width - 24, 6, 18, 18);
+            base.OnResize(e);
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
 
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            _downBtn = e.Button;
+            if (e.Button != MouseButtons.Left) return;
+            _skipClick = false;
+            _pressing = true;
+            _down = e.Location;
+        }
+
+        // 按住左键拖出去就进入排序拖动，松手由外层面板接手换位置
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!_pressing || e.Button != MouseButtons.Left) return;
+            if (Math.Abs(e.X - _down.X) < 6 && Math.Abs(e.Y - _down.Y) < 6) return;
+            _pressing = false;
+            _skipClick = true;
+            DoDragDrop(this, DragDropEffects.Move);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            _pressing = false;
+            if (e.Button == MouseButtons.Right && MenuRequested != null) MenuRequested(this, EventArgs.Empty);
+        }
+
         protected override void OnClick(EventArgs e)
         {
+            if (_skipClick) { _skipClick = false; return; }
+            // 右键只负责弹菜单（在 OnMouseUp 里），不打开应用
+            if (_downBtn != MouseButtons.Left) { base.OnClick(e); return; }
+
             var p = PointToClient(Cursor.Position);
             if (_rDel.Contains(p))
             {
@@ -1708,7 +1771,7 @@ namespace DesktopNotes
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Gfx.FillRound(g, _hover ? Theme.CardHi : Theme.Card, new Rectangle(0, 0, Width - 1, Height - 1), 10);
 
-            var iconRect = new Rectangle((Width - 36) / 2, 14, 36, 36);
+            var iconRect = new Rectangle((Width - 32) / 2, 11, 32, 32);
             if (Icon != null)
             {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -1720,10 +1783,10 @@ namespace DesktopNotes
             }
 
             string name = Item == null ? "" : (Item.Name ?? "");
-            using (var f = Theme.F(12f, FontStyle.Regular))
+            using (var f = Theme.F(11.5f, FontStyle.Regular))
             using (var b = new SolidBrush(_hover ? Theme.TextColor : Theme.Sub))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                g.DrawString(name, f, b, new RectangleF(6, 58, Width - 12, 22), sf);
+                g.DrawString(name, f, b, new RectangleF(5, 48, Width - 10, 20), sf);
 
             if (_hover)
             {
@@ -3747,6 +3810,8 @@ namespace DesktopNotes
         private static extern bool ReleaseCapture();
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
         private static readonly JsonSerializerOptions JsonOpt = new JsonSerializerOptions
         {
@@ -4331,10 +4396,29 @@ namespace DesktopNotes
             _appFlow.DragEnter += (s, e) =>
             {
                 if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+                else if (e.Data.GetDataPresent(typeof(AppTile))) e.Effect = DragDropEffects.Move;
                 else e.Effect = DragDropEffects.None;
             };
+            _appFlow.DragOver += (s, e) =>
+            {
+                if (!e.Data.GetDataPresent(typeof(AppTile))) return;
+                e.Effect = DragDropEffects.Move;
+                int idx = AppIndexAt(_appFlow.PointToClient(Cursor.Position));
+                if (_appFlow.InsertIndex != idx) { _appFlow.InsertIndex = idx; _appFlow.Invalidate(); }
+            };
+            _appFlow.DragLeave += (s, e) => { _appFlow.InsertIndex = -1; _appFlow.Invalidate(); };
             _appFlow.DragDrop += (s, e) =>
             {
+                _appFlow.InsertIndex = -1;
+                _appFlow.Invalidate();
+
+                var tile = e.Data.GetData(typeof(AppTile)) as AppTile;
+                if (tile != null && tile.Item != null)
+                {
+                    MoveApp(tile.Item, AppIndexAt(_appFlow.PointToClient(Cursor.Position)));
+                    return;
+                }
+
                 var files = e.Data.GetData(DataFormats.FileDrop) as string[];
                 if (files == null) return;
                 foreach (var f in files) AddApp(f);
@@ -4366,6 +4450,20 @@ namespace DesktopNotes
                 cp.Style |= 0x00040000;   // WS_THICKFRAME
                 return cp;
             }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // 为了能拖动缩放，窗口带了 WS_THICKFRAME。副作用是 Windows 偶尔会在
+            // 拖边、抢焦点这些时刻把系统的标题栏和粗边框画出来。这里让 DWM 完全不渲染
+            // 非客户区，外观只留自绘的那一层。
+            try
+            {
+                int disabled = 1; // DWMNCRP_DISABLED
+                DwmSetWindowAttribute(Handle, 2 /*DWMWA_NCRENDERING_POLICY*/, ref disabled, sizeof(int));
+            }
+            catch { }
         }
 
         protected override void OnResize(EventArgs e)
@@ -4403,6 +4501,19 @@ namespace DesktopNotes
         {
             const int WM_NCHITTEST = 0x84;
             const int WM_NCCALCSIZE = 0x83;
+            const int WM_NCPAINT = 0x85;
+            const int WM_NCACTIVATE = 0x86;
+            // 系统画的非客户区一律丢掉：标题栏、粗边框都不让它出现
+            if (m.Msg == WM_NCPAINT)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WM_NCACTIVATE)
+            {
+                m.Result = (IntPtr)1;
+                return;
+            }
             // 加了 WS_THICKFRAME 后系统会算 8px 非客户区，这里直接放行整块矩形，
             // 让客户区依旧铺满整个窗口，界面布局尺寸不变。
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
@@ -4582,6 +4693,9 @@ namespace DesktopNotes
                 _cfg.LanNick = nick.Trim();
                 SaveConfig();
             }
+
+            // 点开内部通讯就把要用的权限一次打通：摄像头、麦克风的隐私开关，防火墙放行
+            Perms.EnsureAll();
 
             if (_lan == null)
             {
@@ -6610,12 +6724,13 @@ namespace DesktopNotes
             foreach (var app in _apps)
             {
                 // 图标也从真实目标上取，不取桌面那个壳
-                Image icon = Utility.LoadIcon(AppKey(app), 36);
+                Image icon = Utility.LoadIcon(AppKey(app), 32);
                 if (icon == null && !string.Equals(AppKey(app), app.Path, StringComparison.OrdinalIgnoreCase))
-                    icon = Utility.LoadIcon(app.Path, 36);
+                    icon = Utility.LoadIcon(app.Path, 32);
 
                 var tile = new AppTile { Item = app, Icon = icon };
                 tile.Launch += (s, e) => LaunchApp(app);
+                tile.MenuRequested += (s, e) => ShowAppMenu(app);
                 tile.Removed += (s, e) =>
                 {
                     _apps.Remove(app);
@@ -6626,6 +6741,93 @@ namespace DesktopNotes
             }
             _appFlow.ResumeLayout();
             _appFlow.Invalidate();
+        }
+
+        // 鼠标落在第几个磁贴上（左半算前面，右半算后面）
+        private int AppIndexAt(Point p)
+        {
+            var cs = _appFlow.Controls;
+            for (int i = 0; i < cs.Count; i++)
+            {
+                var c = cs[i];
+                if (p.Y < c.Top) return i;
+                if (p.Y <= c.Bottom && p.X < c.Left + c.Width / 2) return i;
+            }
+            return cs.Count;
+        }
+
+        private void MoveApp(QuickApp app, int index)
+        {
+            int from = _apps.IndexOf(app);
+            if (from < 0) return;
+            if (index > from) index--;
+            if (index < 0) index = 0;
+            if (index > _apps.Count - 1) index = _apps.Count - 1;
+            if (index == from) return;
+
+            _apps.RemoveAt(from);
+            _apps.Insert(index, app);
+            SaveApps();
+            RenderApps();
+        }
+
+        private void ShowAppMenu(QuickApp app)
+        {
+            var menu = new ContextMenuStrip
+            {
+                ShowImageMargin = false,
+                ShowCheckMargin = false,
+                Padding = new Padding(4, 4, 4, 4),
+                Renderer = new ToolStripProfessionalRenderer(new MenuColorTable())
+            };
+            menu.BackColor = Theme.Card;
+            menu.ForeColor = Theme.TextColor;
+            menu.Font = Theme.FR(13f);
+
+            var miOpen = new ToolStripMenuItem("打开文件所在位置");
+            miOpen.Click += (s, e) => OpenAppFolder(app);
+            var miRename = new ToolStripMenuItem("更改名称");
+            miRename.Click += (s, e) => RenameApp(app);
+
+            menu.Items.Add(miOpen);
+            menu.Items.Add(miRename);
+            menu.Closed += (s, e) => BeginInvoke(new Action(() => { try { menu.Dispose(); } catch { } }));
+            menu.Show(Cursor.Position);
+        }
+
+        private void OpenAppFolder(QuickApp app)
+        {
+            try
+            {
+                string target = AppKey(app);
+                if (Directory.Exists(target))
+                {
+                    Process.Start("explorer.exe", "\"" + target + "\"");
+                    return;
+                }
+                if (!File.Exists(target))
+                {
+                    MessageBox.Show(this, "找不到这个文件了：\n" + target, "提示");
+                    return;
+                }
+                Process.Start("explorer.exe", "/select,\"" + target + "\"");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "打不开所在位置：" + ex.Message, "提示");
+            }
+        }
+
+        private void RenameApp(QuickApp app)
+        {
+            using (var dlg = new PromptDialog("更改名称", "显示在磁贴下面的名字", app.Name))
+            {
+                string v = dlg.ShowDialog(this);
+                if (string.IsNullOrWhiteSpace(v)) return;
+                app.Name = v.Trim();
+                SaveApps();
+                RenderApps();
+            }
         }
 
         private void LaunchApp(QuickApp app)

@@ -75,7 +75,7 @@ namespace DesktopNotes
             if (RuleExists()) { File.WriteAllText(marker, "exists"); return; }
 
             string args = string.Format(
-                "advfirewall firewall add rule name=\"桌小强\" dir=in action=allow program=\"{0}\" enable=yes profile=private,domain", exe);
+                "advfirewall firewall add rule name=\"桌小强\" dir=in action=allow program=\"{0}\" enable=yes profile=any", exe);
             try
             {
                 var psi = new ProcessStartInfo("netsh", args)
@@ -107,7 +107,9 @@ namespace DesktopNotes
                 {
                     try
                     {
-                        if (r.Name == "桌小强") return true;
+                        // 手工跑过「放行局域网通信.bat」的，规则名是「桌小强 局域网发现 (UDP 47821)」这种
+                        string n = r.Name as string;
+                        if (!string.IsNullOrEmpty(n) && n.StartsWith("桌小强")) return true;
                     }
                     catch { }
                 }
