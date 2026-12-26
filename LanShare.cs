@@ -55,6 +55,9 @@ namespace DesktopNotes
 
         public event Action Changed;
         public event Action<LanPeer, ChatMsg> Incoming;
+        public event Action<LanPeer, ChatMsg> FileStart;              // 对方开始发文件，先把气泡放出来
+        public event Action<LanPeer, ChatMsg> FileProgress;           // 传输进度（收完那一次也走这里）
+        public event Action<LanPeer, ChatMsg, string> FileFailed;     // 没传成，带原因
         // 语音通话信令：kind = call / callacc / callrej / callbye，附带通话 ID
         public event Action<LanPeer, string, string> CallSignal;
         // 视频通话信令：kind = vcall / vcacc / vrej / vbye / vmode，附带通话 ID 和画面来源（cam / screen）
@@ -330,7 +333,7 @@ namespace DesktopNotes
 
                     string t = "", fname = "", text = "", nick = "", pid = "", callid = "", mode = "";
                     int dur = 0;
-                    long size = 0;
+                    long size = 0, resume = 0;
                     try
                     {
                         using (var doc = JsonDocument.Parse(Encoding.UTF8.GetString(hb)))
@@ -340,6 +343,7 @@ namespace DesktopNotes
                             nick = Str(r, "name"); pid = Str(r, "id");
                             callid = Str(r, "callid"); mode = Str(r, "mode");
                             dur = (int)Long(r, "dur"); size = Long(r, "size");
+                            resume = Long(r, "resume");
                         }
                     }
                     catch { return; }
@@ -382,61 +386,192 @@ namespace DesktopNotes
 
                     if ((t == "file" || t == "voice") && size > 0)
                     {
-                        if (t == "file")
+                        if (t == "voice")
                         {
-                            bool ok = true;
-                            var acc = Accepter;
-                            if (acc != null) { try { ok = acc(peer, fname, size); } catch { ok = false; } }
-                            if (!ok) return;
+                            // 语音消息就几十 KB，一次收完，保持原来的样子
+                            ReceiveVoice(s, peer, fname, size, dur);
+                            return;
                         }
-
-                        string dir = Path.Combine(_recvDir, t == "voice" ? "语音消息" : "接收文件");
-                        Directory.CreateDirectory(dir);
-                        string safe = SafeName(string.IsNullOrEmpty(fname) ? "未命名" : fname);
-                        // 就用对方发来的原名；重名才在末尾加 (2)(3)，不加时间前缀
-                        string path = Path.Combine(dir, safe);
-                        if (File.Exists(path))
-                        {
-                            string stem = Path.GetFileNameWithoutExtension(safe);
-                            string ext = Path.GetExtension(safe);
-                            int n = 2;
-                            do
-                            {
-                                path = Path.Combine(dir, stem + " (" + n + ")" + ext);
-                                n++;
-                            }
-                            while (File.Exists(path));
-                        }
-
-                        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
-                        {
-                            var buf = new byte[64 * 1024];
-                            long left = size;
-                            while (left > 0)
-                            {
-                                int got = s.Read(buf, 0, (int)Math.Min(buf.Length, left));
-                                if (got <= 0) break;
-                                fs.Write(buf, 0, got);
-                                left -= got;
-                            }
-                        }
-
-                        long real = 0;
-                        try { real = new FileInfo(path).Length; } catch { }
-                        if (real <= 0) { try { File.Delete(path); } catch { } return; }
-
-                        FireMsg(peer, new ChatMsg
-                        {
-                            Kind = t,
-                            FilePath = path,
-                            FileSize = real,
-                            Dur = dur,
-                            Mine = false
-                        });
+                        ReceiveFile(c, s, peer, fname, size, resume == 1);
+                        return;
                     }
                 }
             }
             catch { }
+        }
+
+        // ---------------- 收语音：几十 KB，一次收完 ----------------
+        private void ReceiveVoice(NetworkStream s, LanPeer peer, string fname, long size, int dur)
+        {
+            try
+            {
+                string dir = Path.Combine(_recvDir, "语音消息");
+                Directory.CreateDirectory(dir);
+                string path = UniquePath(dir, SafeName(string.IsNullOrEmpty(fname) ? "未命名" : fname));
+
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
+                {
+                    var buf = new byte[64 * 1024];
+                    long left = size;
+                    while (left > 0)
+                    {
+                        int got = s.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                        if (got <= 0) break;
+                        fs.Write(buf, 0, got);
+                        left -= got;
+                    }
+                }
+
+                long real = 0;
+                try { real = new FileInfo(path).Length; } catch { }
+                if (real <= 0) { try { File.Delete(path); } catch { } return; }
+
+                FireMsg(peer, new ChatMsg { Kind = "voice", FilePath = path, FileSize = real, Dur = dur, Mine = false });
+            }
+            catch { }
+        }
+
+        // 就用对方发来的原名；重名才在末尾加 (2)(3)，不加时间前缀
+        private static string UniquePath(string dir, string safe)
+        {
+            string path = Path.Combine(dir, safe);
+            if (!File.Exists(path)) return path;
+            string stem = Path.GetFileNameWithoutExtension(safe);
+            string ext = Path.GetExtension(safe);
+            int n = 2;
+            do
+            {
+                path = Path.Combine(dir, stem + " (" + n + ")" + ext);
+                n++;
+            }
+            while (File.Exists(path));
+            return path;
+        }
+
+        // ---------------- 收文件：先落 .part，断了能接着传 ----------------
+        private void ReceiveFile(TcpClient c, NetworkStream s, LanPeer peer, string fname, long size, bool canResume)
+        {
+            string dir = Path.Combine(_recvDir, "接收文件");
+            Directory.CreateDirectory(dir);
+            string path = UniquePath(dir, SafeName(string.IsNullOrEmpty(fname) ? "未命名" : fname));
+            string part = path + ".part";
+
+            // 上次中断留下的半截文件，长度对得上就接着传
+            long have = 0;
+            try
+            {
+                if (File.Exists(part))
+                {
+                    long len = new FileInfo(part).Length;
+                    if (len > 0 && len < size) have = len;
+                    else if (len >= size) { try { File.Delete(part); } catch { } }
+                }
+            }
+            catch { have = 0; }
+
+            var msg = new ChatMsg
+            {
+                Kind = "file",
+                Mine = false,
+                FilePath = path,
+                FileSize = size,
+                Time = DateTime.Now.ToString("HH:mm"),
+                Transferred = have,
+                StartAt = DateTime.Now
+            };
+
+            // 先把气泡放出来，别让人对着空白界面等几个钟头
+            var fst = FileStart;
+            if (fst != null) { try { fst(peer, msg); } catch { } }
+
+            // 新版发送端会等我一句「从哪开始」。这一步必须赶在问用户之前回，
+            // 不然对方等不及会退回从 0 开始，两边就对不上了
+            if (canResume) { if (!WriteLong(s, have)) return; }
+
+            bool ok = true;
+            var acc = Accepter;
+            if (acc != null) { try { ok = acc(peer, fname, size); } catch { ok = false; } }
+            if (!ok) { Fail(peer, msg, "已拒绝接收"); return; }
+
+            if (canResume)
+            {
+                // 对方会把它实际要用的起点再发一遍，对不上就立刻停，绝不写坏文件
+                long start;
+                try
+                {
+                    c.ReceiveTimeout = 30000;
+                    byte[] ob = new byte[8];
+                    if (!ReadFull(s, ob, 8)) { Fail(peer, msg, "对方中断了连接"); return; }
+                    start = BitConverter.ToInt64(ob, 0);
+                }
+                catch (Exception ex) { Fail(peer, msg, "和对方失去联系：" + ex.Message); return; }
+                if (start != have) { Fail(peer, msg, "两边续传位置对不上，这次先取消了，请重新发一次"); return; }
+            }
+
+            try { c.ReceiveTimeout = 0; } catch { }   // 大文件传几小时都正常，不能有超时
+
+            try
+            {
+                using (var fs = new FileStream(part, have > 0 ? FileMode.Open : FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (have > 0) fs.Seek(have, SeekOrigin.Begin);
+                    var buf = new byte[256 * 1024];
+                    long got = have;
+                    int lastPct = -1;
+                    var lastAt = DateTime.Now;
+                    while (got < size)
+                    {
+                        int n = s.Read(buf, 0, (int)Math.Min(buf.Length, size - got));
+                        if (n <= 0)
+                        {
+                            Fail(peer, msg, "连接断了，已收到 " + ChatView.SizeText(got) + "，再发一次会接着传");
+                            return;
+                        }
+                        fs.Write(buf, 0, n);
+                        got += n;
+                        msg.Transferred = got;
+                        var now = DateTime.Now;
+                        int pct = (int)(got * 100 / size);
+                        if (pct != lastPct || (now - lastAt).TotalMilliseconds > 250)
+                        {
+                            lastPct = pct; lastAt = now;
+                            var fp = FileProgress;
+                            if (fp != null) { try { fp(peer, msg); } catch { } }
+                        }
+                    }
+                    fs.Flush();
+                }
+            }
+            catch (Exception ex)
+            {
+                Fail(peer, msg, "传输中断：" + ex.Message);
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(part, path);
+            }
+            catch (Exception ex) { Fail(peer, msg, "收完了但改名失败：" + ex.Message); return; }
+
+            msg.Transferred = size;
+            var done = FileProgress;
+            if (done != null) { try { done(peer, msg); } catch { } }
+            FireMsg(peer, msg);
+        }
+
+        private void Fail(LanPeer peer, ChatMsg msg, string why)
+        {
+            msg.Error = why;
+            var ff = FileFailed;
+            if (ff != null) { try { ff(peer, msg, why); } catch { } }
+        }
+
+        private static bool WriteLong(NetworkStream s, long v)
+        {
+            try { s.Write(BitConverter.GetBytes(v), 0, 8); s.Flush(); return true; }
+            catch { return false; }
         }
 
         private static string SafeName(string s)
@@ -480,7 +615,9 @@ namespace DesktopNotes
             if (h != null) { try { h(p, m); } catch { } }
         }
 
-        public bool SendTo(LanPeer p, ChatMsg m)
+        public bool SendTo(LanPeer p, ChatMsg m) { return SendTo(p, m, null); }
+
+        public bool SendTo(LanPeer p, ChatMsg m, Action<long> onProgress)
         {
             LastError = "";
             if (p == null) { LastError = "找不到对方"; return false; }
@@ -535,6 +672,7 @@ namespace DesktopNotes
                             h["fname"] = fname;
                             h["size"] = size;
                             if (m.Kind == "voice") h["dur"] = m.Dur;
+                            if (m.Kind == "file") h["resume"] = 1;   // 告诉对方：我会等你给的断点
                         }
 
                         byte[] hb = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(h));
@@ -549,16 +687,47 @@ namespace DesktopNotes
                             }
                             else
                             {
+                                long start = 0;
+                                // 新版接收端会先给一句「从哪开始」；老版本不回话，等 6 秒就当从头传
+                                try
+                                {
+                                    c.ReceiveTimeout = 6000;
+                                    byte[] ab = new byte[8];
+                                    if (ReadFull(s, ab, 8))
+                                    {
+                                        start = BitConverter.ToInt64(ab, 0);
+                                        if (start < 0) { LastError = "对方拒收了这个文件"; return false; }
+                                        if (start > size) start = 0;
+                                        // 把我实际要用的起点回给对面，两边对不上对方会中止，绝不写坏文件
+                                        s.Write(BitConverter.GetBytes(start), 0, 8);
+                                        s.Flush();
+                                    }
+                                }
+                                catch { start = 0; }
+                                try { c.ReceiveTimeout = 0; } catch { }
+
                                 using (var fs = File.OpenRead(m.FilePath))
                                 {
-                                    var buf = new byte[64 * 1024];
-                                    long left = size;
-                                    int n;
-                                    while (left > 0 && (n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left))) > 0)
+                                    if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+                                    var buf = new byte[256 * 1024];
+                                    long left = size - start;
+                                    long sent = start;
+                                    var lastAt = DateTime.Now;
+                                    while (left > 0)
                                     {
+                                        int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                                        if (n <= 0) break;
                                         s.Write(buf, 0, n);
                                         left -= n;
+                                        sent += n;
+                                        if (onProgress != null && (DateTime.Now - lastAt).TotalMilliseconds > 250)
+                                        {
+                                            lastAt = DateTime.Now;
+                                            try { onProgress(sent); } catch { }
+                                        }
                                     }
+                                    if (left > 0) { LastError = "文件没读完，可能正被别的程序占用或已经被改动"; return false; }
+                                    if (onProgress != null) { try { onProgress(sent); } catch { } }
                                 }
                             }
                         }

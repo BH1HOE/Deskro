@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using NAudio.Wave;
@@ -24,6 +25,16 @@ namespace DesktopNotes
         public int Dur { get; set; }
         public string Mode { get; set; } = "cam";   // 视频通话画面来源：cam / screen
         public string Time { get; set; } = "";
+
+        // 下面几项只用于正在传的文件，不写进聊天记录
+        [JsonIgnore] public long Transferred { get; set; }        // 已经传了多少字节
+        [JsonIgnore] public DateTime StartAt { get; set; } = DateTime.MinValue;
+        [JsonIgnore] public string Error { get; set; } = "";      // 非空表示这次没传成
+
+        public bool InTransfer
+        {
+            get { return Kind == "file" && Error.Length == 0 && FileSize > 0 && Transferred < FileSize; }
+        }
     }
 
     internal static class ChatStore
@@ -113,6 +124,7 @@ namespace DesktopNotes
         private bool _hover;
 
         public bool Active;   // 录音中之类的“进行中”状态，用红色描边区分
+        public bool Dim;      // 灰掉：当前用不上这个键（比如还没连上手机）
 
         public PillButton()
         {
@@ -134,7 +146,7 @@ namespace DesktopNotes
 
             Color fill = Active ? Color.FromArgb(253, 236, 236) : (_hover ? Theme.CardHi : Color.White);
             Color line = Active ? Color.FromArgb(232, 78, 78) : (_hover ? Theme.Line : Theme.Line);
-            Color text = Active ? Color.FromArgb(214, 62, 62) : (_hover ? Theme.TextColor : Theme.Sub);
+            Color text = Dim ? Theme.Dim : (Active ? Color.FromArgb(214, 62, 62) : (_hover ? Theme.TextColor : Theme.Sub));
 
             using (var p = Gfx.Round(rect, rad))
             using (var b = new SolidBrush(fill))
@@ -174,6 +186,7 @@ namespace DesktopNotes
 
         public void Add(ChatMsg m)
         {
+            if (m == null || _msgs.Contains(m)) return;
             _msgs.Add(m);
             ScrollToEnd();
         }
@@ -236,6 +249,8 @@ namespace DesktopNotes
 
         public static string SizeText(long b)
         {
+            if (b >= 1024L * 1024 * 1024 * 1024) return (b / 1024.0 / 1024.0 / 1024.0 / 1024.0).ToString("0.00") + " TB";
+            if (b >= 1024L * 1024 * 1024) return (b / 1024.0 / 1024.0 / 1024.0).ToString("0.00") + " GB";
             if (b >= 1024 * 1024) return (b / 1024.0 / 1024.0).ToString("0.0") + " MB";
             if (b >= 1024) return (b / 1024.0).ToString("0") + " KB";
             return b + " B";
@@ -259,7 +274,7 @@ namespace DesktopNotes
                     int h;
                     if (m.Kind == "text")
                         h = Wrap(m.Text ?? "", fText).Count * LineH + 18;
-                    else if (m.Kind == "file") h = 54;
+                    else if (m.Kind == "file") h = m.InTransfer ? 64 : 54;
                     else h = 42;
                     y += h + 4 + 24;
                 }
@@ -347,8 +362,8 @@ namespace DesktopNotes
                     }
                     else if (m.Kind == "file")
                     {
-                        w = MaxBubble;
-                        h = 54;
+                        w = m.InTransfer ? Math.Max(MaxBubble, Width - 24) : MaxBubble;
+                        h = m.InTransfer ? 64 : 54;
                     }
                     else
                     {
@@ -384,8 +399,44 @@ namespace DesktopNotes
                             new Rectangle(rect.X + 10, rect.Y + 14, 24, 24), fg, TextFormatFlags.NoPrefix);
                         TextRenderer.DrawText(g, nm, fMeta, new Rectangle(rect.X + 38, rect.Y + 9, rect.Width - 50, 20), fg,
                             TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                        TextRenderer.DrawText(g, SizeText(m.FileSize) + "　点一下打开 · 右键另存为", fSmall,
-                            new Rectangle(rect.X + 38, rect.Y + 29, rect.Width - 50, 16), sub, TextFormatFlags.NoPrefix);
+
+                        if (m.Error.Length > 0)
+                        {
+                            // 传输失败：把原因直接写在气泡里，不再静默吞掉
+                            TextRenderer.DrawText(g, m.Error, fSmall, new Rectangle(rect.X + 38, rect.Y + 29, rect.Width - 50, 16),
+                                m.Mine ? Color.FromArgb(255, 226, 226) : Color.FromArgb(208, 74, 70),
+                                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        }
+                        else if (m.InTransfer)
+                        {
+                            int pct = m.FileSize > 0 ? (int)(m.Transferred * 100 / m.FileSize) : 0;
+                            var track = new Rectangle(rect.X + 38, rect.Y + 33, rect.Width - 52, 6);
+                            using (var tb = new SolidBrush(m.Mine ? Color.FromArgb(72, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0)))
+                                g.FillRectangle(tb, track);
+                            int fw = (int)(track.Width * (m.Transferred / (double)m.FileSize));
+                            if (fw < 3) fw = 3;
+                            if (fw > track.Width) fw = track.Width;
+                            using (var fb = new SolidBrush(m.Mine ? Color.White : Theme.Accent))
+                                g.FillRectangle(fb, new Rectangle(track.X, track.Y, fw, track.Height));
+
+                            double secs = m.StartAt == DateTime.MinValue ? 0 : (DateTime.Now - m.StartAt).TotalSeconds;
+                            double sp = secs > 0.5 ? m.Transferred / secs : 0;
+                            string info = pct + "%　" + SizeText(m.Transferred) + " / " + SizeText(m.FileSize);
+                            if (sp > 1024)
+                            {
+                                info += "　" + SizeText((long)sp) + "/s";
+                                long leftB = Math.Max(0, m.FileSize - m.Transferred);
+                                long leftS = (long)Math.Min(359999, leftB / sp);
+                                info += "　剩 " + (leftS / 60) + ":" + (leftS % 60).ToString("00");
+                            }
+                            TextRenderer.DrawText(g, info, fSmall, new Rectangle(rect.X + 38, rect.Y + 41, rect.Width - 50, 16), sub,
+                                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        }
+                        else
+                        {
+                            TextRenderer.DrawText(g, SizeText(m.FileSize) + "　点一下打开 · 右键另存为", fSmall,
+                                new Rectangle(rect.X + 38, rect.Y + 29, rect.Width - 50, 16), sub, TextFormatFlags.NoPrefix);
+                        }
                         _hit.Add(new object[] { rect, "file", m.FilePath });
                     }
                     else if (m.Kind == "voice")
@@ -450,6 +501,7 @@ namespace DesktopNotes
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = true;
+            AppIcon.Apply(this);
             BackColor = Theme.Bg;
             DoubleBuffered = true;
             Font = Theme.FR(14f);
@@ -666,9 +718,26 @@ namespace DesktopNotes
 
             var peer = _peer;
             var svc = _svc;
+            bool isFile = m.Kind == "file";
+            if (isFile) m.StartAt = DateTime.Now;
+
             Task.Run(() =>
             {
-                bool ok = svc.SendTo(peer, m);
+                // 传文件时把进度实时塞回气泡；普通消息不需要
+                Action<long> prog = null;
+                if (isFile)
+                {
+                    prog = sent =>
+                    {
+                        m.Transferred = sent;
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            try { BeginInvoke(new Action(() => _view.Invalidate())); } catch { }
+                        }
+                    };
+                }
+
+                bool ok = svc.SendTo(peer, m, prog);
                 if (!ok)
                 {
                     string err = svc.LastError;
@@ -678,7 +747,24 @@ namespace DesktopNotes
                         {
                             BeginInvoke(new Action(() =>
                             {
-                                _view.Add(new ChatMsg { Kind = "sys", Text = "没发出去：" + err, Time = "" });
+                                if (isFile) { m.Error = err; _view.Invalidate(); }
+                                else _view.Add(new ChatMsg { Kind = "sys", Text = "没发出去：" + err, Time = "" });
+                            }));
+                        }
+                        catch { }
+                    }
+                }
+                else if (isFile)
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                m.Transferred = m.FileSize;   // 收尾：进度条走满，恢复成正常样式
+                                m.Error = "";
+                                _view.Invalidate();
                             }));
                         }
                         catch { }
@@ -692,6 +778,19 @@ namespace DesktopNotes
             _view.Add(m);
             ChatStore.Add(_key, m);
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        }
+
+        // 对方开始发文件／传文件／传失败
+        public void TransferStart(ChatMsg m)
+        {
+            _view.Add(m);
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            _view.Invalidate();
+        }
+
+        public void TransferTick(ChatMsg m)
+        {
+            _view.Invalidate();
         }
 
         private void SendFile()

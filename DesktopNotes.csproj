@@ -16,6 +16,12 @@
     <Copyright>Copyright © 2026 优选软件库</Copyright>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
+  <!-- ReadyToRun 实测不划算：单文件是压缩包，R2R 镜像没法在内存里直接用，每次启动都要先解到临时目录，
+       体积 +6.4MB（57.3M → 63.7M），启动到窗口出现从 1.4s 变成 2.5s，而它只是预编译、并不是加壳，
+       防不住反编译。所以这里默认关掉，真正要防改走「签名自校验 + 混淆」。 -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' != ''">
+    <PublishReadyToRun>false</PublishReadyToRun>
+  </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="avatar_default.png" />
     <EmbeddedResource Include="reward.png" />

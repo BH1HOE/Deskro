@@ -20,6 +20,30 @@ using System.Windows.Forms;
 
 namespace DesktopNotes
 {
+    // ============================ 窗口图标 ============================
+    // 无边框窗口如果不显式给 Icon，任务栏上会退成系统那个灰方块，
+    // 所以统一从自己的 exe 里取图标（csproj 里 ApplicationIcon = app.ico）
+    internal static class AppIcon
+    {
+        private static Icon _ico;
+        private static bool _tried;
+
+        public static Icon Get()
+        {
+            if (_tried) return _ico;
+            _tried = true;
+            try { _ico = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            if (_ico == null) { try { _ico = SystemIcons.Application; } catch { } }
+            return _ico;
+        }
+
+        public static void Apply(Form f)
+        {
+            if (f == null) return;
+            try { var i = Get(); if (i != null) f.Icon = i; } catch { }
+        }
+    }
+
     // ============================ 主题 ============================
     internal static class Theme
     {
@@ -850,6 +874,7 @@ namespace DesktopNotes
 
         private int _hover = -1;
         private Rectangle[] _rects = new Rectangle[0];
+        private float _fsPx = 15f;   // 窄窗口下字体和间距会自适应缩小，别让最后一个页签被切掉
 
         public TabStrip()
         {
@@ -860,16 +885,35 @@ namespace DesktopNotes
 
         private void MeasureTabs()
         {
-            var rects = new Rectangle[Items.Length];
-            int x = 4;
-            using (var f = Theme.F(15f, FontStyle.Regular))
+            int n = Items.Length;
+            if (n == 0) { _rects = new Rectangle[0]; return; }
+            var rects = new Rectangle[n];
+            var ws = new int[n];
+
+            // 先按原来的字号 + 16 间距试；放不下就压间距，再放不下才缩字号（最小 11px）
+            float fs = 15f;
+            int gap = 16;
+            for (int round = 0; round < 5; round++)
             {
-                for (int i = 0; i < Items.Length; i++)
-                {
-                    var sz = TextRenderer.MeasureText(Items[i], f);
-                    rects[i] = new Rectangle(x, 0, sz.Width + 4, Height);
-                    x += sz.Width + 4 + 16;
-                }
+                using (var f = Theme.F(fs, FontStyle.Regular))
+                    for (int i = 0; i < n; i++) ws[i] = TextRenderer.MeasureText(Items[i], f).Width + 4;
+                int sum = 0;
+                for (int i = 0; i < n; i++) sum += ws[i];
+                int spare = Width - 8 - sum;
+                int needGap = n > 1 ? 16 : 0;
+                if (spare >= needGap * (n - 1)) { gap = needGap; break; }
+                if (spare >= 2 * (n - 1)) { gap = Math.Max(2, spare / (n - 1)); break; }
+                gap = 2;
+                if (fs <= 11f) break;
+                fs = Math.Max(11f, fs - 1.5f);
+            }
+            _fsPx = fs;
+
+            int x = 4;
+            for (int i = 0; i < n; i++)
+            {
+                rects[i] = new Rectangle(x, 0, ws[i], Height);
+                x += ws[i] + gap;
             }
             _rects = rects;
         }
@@ -907,7 +951,7 @@ namespace DesktopNotes
             MeasureTabs();
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var f = Theme.F(15f, FontStyle.Regular))
+            using (var f = Theme.F(_fsPx, FontStyle.Regular))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
                 for (int i = 0; i < Items.Length; i++)
@@ -1633,20 +1677,65 @@ namespace DesktopNotes
     }
 
     // ============================ 快捷应用拖放区 ============================
-    internal class AppDropPanel : FlowLayoutPanel
+    internal class AppDropPanel : Panel
     {
         public string Hint = "把桌面上的快捷方式拖进来";
         // 拖着磁贴换位置时，画一条竖线表示会插到哪里；-1 表示不显示
         public int InsertIndex = -1;
+        // 固定几等分：3 列，左右两侧贴齐面板（面板宽度与上方天气卡一致）
+        public int Columns = 3;
+        public const int TileGap = 6;
+        public const int TileH = 84;
+
+        private bool _laying;
 
         public AppDropPanel()
         {
             DoubleBuffered = true;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
-            WrapContents = true;
             AutoScroll = true;
             BackColor = Theme.Bg;
             AllowDrop = true;
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            TileLayout();
+        }
+
+        // 三等分铺满：列间距 6px，第一列贴左、最后一列贴右，和上面天气卡左右对齐
+        public void TileLayout()
+        {
+            if (_laying || Controls.Count == 0) return;
+            _laying = true;
+            try
+            {
+                int cols = Math.Max(1, Columns);
+                int rows = (Controls.Count + cols - 1) / cols;
+                int needH = rows * TileH + (rows - 1) * TileGap;
+                int availW = Width;
+                // 内容超高要出竖向滚动条时，先把滚动条宽度让出来，避免宽度反复变化
+                if (needH > Height) availW -= SystemInformation.VerticalScrollBarWidth;
+                availW = Math.Max(60, availW);
+                AutoScrollMinSize = new Size(0, needH);
+
+                int cell = (availW - TileGap * (cols - 1)) / cols;
+                if (cell < 1) cell = 1;
+                // 除不尽的余数补给最后一列，保证右边缘严格贴齐
+                int lastExtra = availW - (cols * cell + TileGap * (cols - 1));
+
+                var off = AutoScrollPosition;
+                for (int i = 0; i < Controls.Count; i++)
+                {
+                    int col = i % cols, row = i / cols;
+                    int w = cell + (col == cols - 1 ? lastExtra : 0);
+                    var r = new Rectangle(col * (cell + TileGap) + off.X, row * (TileH + TileGap) + off.Y, w, TileH);
+                    var c = Controls[i];
+                    if (c.Bounds != r) c.Bounds = r;
+                }
+            }
+            finally { _laying = false; }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1658,7 +1747,7 @@ namespace DesktopNotes
                 if (InsertIndex < Controls.Count)
                 {
                     var c = Controls[InsertIndex];
-                    x = c.Left - 4; top = c.Top + 4; bottom = c.Bottom - 4;
+                    x = Math.Max(1, c.Left - 3); top = c.Top + 4; bottom = c.Bottom - 4;
                 }
                 else
                 {
@@ -1707,14 +1796,14 @@ namespace DesktopNotes
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Bg;
-            Size = new Size(96, 88);
-            Margin = new Padding(4);
+            Size = new Size(86, 84);
+            Margin = new Padding(3);
             Cursor = Cursors.Hand;
         }
 
         protected override void OnResize(EventArgs e)
         {
-            _rDel = new Rectangle(Width - 24, 6, 18, 18);
+            _rDel = new Rectangle(Width - 21, 4, 15, 15);
             base.OnResize(e);
         }
 
@@ -1771,7 +1860,7 @@ namespace DesktopNotes
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Gfx.FillRound(g, _hover ? Theme.CardHi : Theme.Card, new Rectangle(0, 0, Width - 1, Height - 1), 10);
 
-            var iconRect = new Rectangle((Width - 32) / 2, 11, 32, 32);
+            var iconRect = new Rectangle((Width - 30) / 2, 16, 30, 30);
             if (Icon != null)
             {
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -1783,14 +1872,14 @@ namespace DesktopNotes
             }
 
             string name = Item == null ? "" : (Item.Name ?? "");
-            using (var f = Theme.F(11.5f, FontStyle.Regular))
+            using (var f = Theme.F(11f, FontStyle.Regular))
             using (var b = new SolidBrush(_hover ? Theme.TextColor : Theme.Sub))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                g.DrawString(name, f, b, new RectangleF(5, 48, Width - 10, 20), sf);
+                g.DrawString(name, f, b, new RectangleF(4, 50, Width - 8, 18), sf);
 
             if (_hover)
             {
-                using (var f = Theme.F(13f, FontStyle.Regular))
+                using (var f = Theme.F(12f, FontStyle.Regular))
                 using (var b = new SolidBrush(Theme.Dim))
                 using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     g.DrawString("×", f, b, _rDel, sf);
@@ -2461,7 +2550,7 @@ namespace DesktopNotes
     // ============================ 设置面板 ============================
     internal class SettingsPopup : Form
     {
-        private static readonly string[] Labels = { "修改头像", "保持最前", "桌面贴纸", "桌面宠物", "界面颜色", "文字颜色", "开机启动", "备份恢复", "软件更新", "打赏作者" };
+        private static readonly string[] Labels = { "修改头像", "保持前端", "桌面贴纸", "桌面宠物", "界面颜色", "文字颜色", "开机启动", "备份恢复", "软件更新", "打赏作者" };
 
         public bool TopmostOn;
         public bool StickerOn;
@@ -3851,12 +3940,17 @@ namespace DesktopNotes
         private Panel _titleBar;
         private PillButton _recBtn;
         private PillButton _btnLan;
+        private PillButton _btnFish;
+        // 手机投屏（内置 scrcpy，USB / 无线两种连法）
+        private PillButton _btnPhone;
+        private PhoneLinkForm _phone;
+        private bool _fishBusy;
         private Image _lanIcon;
         private LanPanel _lanPanel;
         private LanService _lan;
         private bool _lanOn;
         private readonly Dictionary<string, ChatForm> _chats = new Dictionary<string, ChatForm>();
-        private FlatButton _btnSaveAs;
+        private PillButton _btnSaveAs;
         private string _pendingFile;
         private Image _recIcon, _stopIcon;
         private Recorder _recorder;
@@ -3874,8 +3968,8 @@ namespace DesktopNotes
         private FocusSink _focusSink;
         private FlatButton _btnAddTask;
         private HintFlow _taskFlow;
-        private Label _lblStat;
-        private TextButton _btnHistory;
+        private FlatButton _lblStat;
+        private FlatButton _btnHistory;
         private SegBar _taskFilter;
         private FlatButton _btnFocus;
         private System.Windows.Forms.Timer _focusTimer;
@@ -3888,8 +3982,11 @@ namespace DesktopNotes
         // GitHub 的 releases/latest/download/ 是永久固定地址：只要每次发版的 asset 名固定为 Deskro.exe，
         // 不管发多少版本，这个 URL 永远指向最新版，不需要每次改地址。
         // 国内直连 GitHub 实测只有 100KB/s 左右，57MB 要八九分钟还容易断，所以加速镜像排前面。
+        // 镜像会时好时坏，多留几条，前一条挂了自动退到下一条。
         private static readonly string[] UpdateExeUrls =
         {
+            "https://gh-proxy.com/https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe",
+            "https://hk.gh-proxy.com/https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe",
             "https://ghfast.top/https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe",
             "https://github.com/BH1HOE/Deskro/releases/latest/download/Deskro.exe"
         };
@@ -3942,14 +4039,44 @@ namespace DesktopNotes
         private DateTime _minuteKey = DateTime.MinValue;
         private readonly HashSet<string> _fired = new HashSet<string>();
 
-        private int _expandedHeight = 620;
+        private int _expandedHeight = 760;   // 打开就是个瘦高条：窄一点、高一点，一屏装下更多待办
         private bool _collapsed;
         private bool _ready;
 
-        // 胶囊折叠：收起来时标题栏里显示 头像 / 录音 / 时间，点一下展开
-        private const int CapH = 48;      // 胶囊高度：10 + 28 + 10
+        // 胶囊折叠：收起来后仍是「头像 + 上下两排按钮」，只是下面内容全藏起来
+        private const int CapH = TitleH + 16;   // 64 顶栏 + 上下各 8 的边框带
         private const int CapPad = 10;    // 左右上下留白，和窗口圆角一致
         private Label _capsuleInfo;
+
+        // 展开时顶栏排成上下两排：24 + 4 + 24 = 52，头像放大到和这两排一样高、上下齐平
+        private const int PillH = 24;
+        private const int PillRowGap = 4;
+        private const int PillBlockH = PillH * 2 + PillRowGap;
+        private const int CapTop = 6;
+        private const int TitleH = PillBlockH + CapTop * 2;   // 64
+        private const int BodyTop = 74;                       // 顶栏下方内容的起始 y
+
+        private static int _pill4W;
+        // 胶囊只要放得下四个字就够窄了：按字体量一遍再加左右内边距
+        private static int Pill4W()
+        {
+            if (_pill4W > 0) return _pill4W;
+            try
+            {
+                using (var f = Theme.F(12f, FontStyle.Regular))
+                    _pill4W = TextRenderer.MeasureText("快速录音", f).Width + 14;
+            }
+            catch { _pill4W = 60; }
+            if (_pill4W < 52) _pill4W = 52;
+            return _pill4W;
+        }
+
+        // 窗口最瘦宽度：放得下 头像 + 两列四字胶囊 + 右侧三颗按钮，同时不让待办第二行挤到一起
+        private static int MinWinW()
+        {
+            int need = 2 + PillBlockH + 8 + Pill4W() * 2 + 6 + 12 + 92 + 16;
+            return Math.Max(336, need);
+        }
 
         // 桌面贴纸（半透明小窗，把待办钉在桌面）
         private StickerForm _sticker;
@@ -4024,6 +4151,8 @@ namespace DesktopNotes
                 _chats.Clear();
                 if (_sticker != null && !_sticker.IsDisposed) _sticker.Close();
                 if (_pet != null && !_pet.IsDisposed) _pet.Close();
+                // 投屏窗口没有 Owner，主程序退出时得自己收掉，不然 scrcpy 会留在后台
+                try { if (_phone != null && !_phone.IsDisposed) _phone.Close(); } catch { }
                 SettlePendingFile();
                 // 在线升级换代时 exe 已被改名，运行时再去加载没用到过的程序集会失败，
                 // 所以升级路径在上游已经存过盘，这里不再重复保存，也不让保存异常冒到退出流程
@@ -4037,9 +4166,10 @@ namespace DesktopNotes
             Text = "桌小强";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
+            AppIcon.Apply(this);
             BackColor = Theme.Bg;
-            ClientSize = new Size(400, _expandedHeight);
-            MinimumSize = new Size(356, 430);
+            ClientSize = new Size(MinWinW(), _expandedHeight);
+            MinimumSize = new Size(MinWinW(), 460);
             DoubleBuffered = true;
             Font = Theme.FR(15f);
 
@@ -4076,10 +4206,22 @@ namespace DesktopNotes
             _btnLan.Click += (s, e) => ToggleLan();
             _titleBar.Controls.Add(_btnLan);
 
-            // 录完之后才出现的「另存为」
-            _btnSaveAs = new FlatButton { Text = "另存为", TextSize = 13f, Bounds = new Rectangle(98, 2, 62, 28), Visible = false };
+            // 「内部通讯」右边是「手机连接」：数据线或同一 WiFi 连安卓手机，电脑上看手机画面、鼠标键盘直接控
+            _btnPhone = new PillButton { Text = "手机连接", Bounds = new Rectangle(174, 12, 62, 24) };
+            _tip.SetToolTip(_btnPhone, "手机连接 · USB / 无线");
+            _btnPhone.Click += (s, e) => OpenPhone();
+            _titleBar.Controls.Add(_btnPhone);
+
+            // 最右边的「摸鱼时间」胶囊：一键打开 MyDouyin（抖音 / 红果短剧）
+            _btnFish = new PillButton { Text = "摸鱼时间", Bounds = new Rectangle(238, 12, 62, 24) };
+            _tip.SetToolTip(_btnFish, "抖音 · 红果短剧");
+            _btnFish.Click += (s, e) => LaunchFish();
+            _titleBar.Controls.Add(_btnFish);
+
+            // 录完之后顶掉「快速录音」那颗胶囊的「保存录音」
+            _btnSaveAs = new PillButton { Text = "保存录音", Bounds = new Rectangle(44, 12, 62, 24), Visible = false };
             _btnSaveAs.Click += (s, e) => SaveRecordingAs();
-            _tip.SetToolTip(_btnSaveAs, "另存到指定位置");
+            _tip.SetToolTip(_btnSaveAs, "保存到指定位置");
             _titleBar.Controls.Add(_btnSaveAs);
 
             // 收成胶囊时显示的一行信息
@@ -4221,13 +4363,11 @@ namespace DesktopNotes
             _taskFilter.Changed += (s, e) => RenderTasks();
             _pageTasks.Controls.Add(_taskFilter);
 
-            _lblStat = new Label
+            _lblStat = new FlatButton
             {
-                ForeColor = Theme.Sub,
-                Font = Theme.F(12.5f, FontStyle.Regular),
-                Bounds = new Rectangle(14, 360, 150, 22),
-                BackColor = Theme.Bg,
                 Text = "完成 0/0",
+                Bounds = new Rectangle(14, 360, 96, 30),
+                TextSize = 11f,
                 Cursor = Cursors.Hand
             };
             _lblStat.Click += (s, e) => ShowStats();
@@ -4239,7 +4379,7 @@ namespace DesktopNotes
             _btnFocus.Cursor = Cursors.Hand;
             _pageTasks.Controls.Add(_btnFocus);
 
-            _btnHistory = new TextButton { Text = "待办记录", Bounds = new Rectangle(232, 356, 152, 30), TextSize = 13f };
+            _btnHistory = new FlatButton { Text = "待办记录", Bounds = new Rectangle(232, 356, 116, 30), TextSize = 11f };
             _btnHistory.Click += (s, e) => ShowHistory();
             _pageTasks.Controls.Add(_btnHistory);
         }
@@ -4595,30 +4735,37 @@ namespace DesktopNotes
 
             // 通告条存在时整块内容下移 28px
             const int mqH = 22;
-            int mqTop = 50;
+            int mqTop = BodyTop;
             if (_marquee != null) _marquee.Visible = _noticeOn && !_collapsed;
             if (_lanPanel != null) _lanPanel.Visible = _lanOn && !_collapsed;
             bool hasNotice = _noticeOn && _marquee != null;
             int shift = hasNotice ? mqH + 6 : 0;
-            int hostTop = 192 + shift;
+            int hostTop = BodyTop + 142 + shift;
             int hh = Math.Max(80, h - hostTop - edge);
 
-            // 顶栏：展开和收成胶囊用同一套比例——图标 28、上左下留白 10、按钮垂直居中
-            // 收起时顶栏高度要让出底部 8px 边框带，否则会盖住窗口底边那条线
-            _titleBar.Bounds = new Rectangle(edge, edge, hw, _collapsed ? Math.Max(24, h - edge * 2) : 40);
-            int iy = CapPad - edge;              // 图标在标题栏里的 y（窗口里是 10）
-            int by = (CapH - 26) / 2 - edge;     // 按钮在标题栏里的 y（窗口里是 11）
+            // 顶栏：不管是展开还是收成胶囊，都是「头像 + 上下两排按钮」这一套，只是胶囊宽度就是窗口宽度
+            int barH = _collapsed ? Math.Max(24, h - edge * 2) : TitleH;
+            _titleBar.Bounds = new Rectangle(edge, edge, hw, barH);
             int ax = CapPad - edge;
-            int py = iy + 2;                     // 胶囊 24 高，跟 28 的圆垂直居中
-            const int pillW = 62, pillGap = 4;
-            _avatar.Location = new Point(ax, iy);
-            if (_recBtn != null) _recBtn.Bounds = new Rectangle(ax + 34, py, pillW, 24);
-            int lanX = ax + 34 + pillW + pillGap;
-            if (_btnLan != null) _btnLan.Bounds = new Rectangle(lanX, py, pillW, 24);
-            if (_btnSaveAs != null) _btnSaveAs.Bounds = new Rectangle(lanX + pillW + pillGap, py, 50, 24);
-            if (_capsuleInfo != null)
-                _capsuleInfo.Bounds = new Rectangle(lanX, iy,
-                    Math.Max(60, hw - lanX - 136), 28);
+            int by = (barH - 26) / 2;
+            // 头像直径 = 两排按钮的总高，左上角齐平
+            _avatar.Bounds = new Rectangle(ax, CapTop, PillBlockH, PillBlockH);
+            int bx = ax + PillBlockH + 8;                       // 按钮区左边界
+            const int colGap = 6;
+            int colW = Pill4W();                                // 胶囊只留四个字的宽度
+            int c1 = bx, c2 = bx + colW + colGap;
+            int r1 = CapTop, r2 = CapTop + PillH + PillRowGap;
+            if (_recBtn != null) { _recBtn.Visible = _btnSaveAs == null || !_btnSaveAs.Visible; _recBtn.Bounds = new Rectangle(c1, r1, colW, PillH); }
+            if (_btnLan != null) { _btnLan.Visible = true; _btnLan.Bounds = new Rectangle(c2, r1, colW, PillH); }
+            if (_btnPhone != null)
+            {
+                _btnPhone.Bounds = new Rectangle(c1, r2, colW, PillH);
+                _btnPhone.Visible = true;
+            }
+            if (_btnFish != null) { _btnFish.Bounds = new Rectangle(c2, r2, colW, PillH); _btnFish.Visible = true; }
+            // 录完之后「保存录音」顶掉的是第一排「快速录音」的格子，不再占用第二排「手机连接」
+            if (_btnSaveAs != null) _btnSaveAs.Bounds = new Rectangle(c1, r1, colW, PillH);
+            if (_capsuleInfo != null) _capsuleInfo.Bounds = new Rectangle(c1, CapTop, Math.Max(60, hw - c1 - 136), 28);
             if (_btnFold != null) _btnFold.Location = new Point(hw - 92, by);
             _btnMin.Location = new Point(hw - 60, by);
             _btnClose.Location = new Point(hw - 28, by);
@@ -4628,9 +4775,9 @@ namespace DesktopNotes
             if (_marquee != null)
                 _marquee.Bounds = new Rectangle(12, mqTop, Math.Max(120, w - 24), mqH);
 
-            _weather.Bounds = new Rectangle(12, 50 + shift, Math.Max(120, w - 24), 94);
-            if (_lanPanel != null) _lanPanel.Bounds = new Rectangle(12, 50 + shift, Math.Max(120, w - 24), 94);
-            _tabs.Bounds = new Rectangle(12, 152 + shift, Math.Max(120, w - 24), 34);
+            _weather.Bounds = new Rectangle(12, BodyTop + shift, Math.Max(120, w - 24), 94);
+            if (_lanPanel != null) _lanPanel.Bounds = new Rectangle(12, BodyTop + shift, Math.Max(120, w - 24), 94);
+            _tabs.Bounds = new Rectangle(12, BodyTop + 102 + shift, Math.Max(120, w - 24), 34);
             _host.Bounds = new Rectangle(edge, hostTop, hw, hh);
 
             // 待办
@@ -4650,12 +4797,13 @@ namespace DesktopNotes
             if (_taskFilter != null)
                 _taskFilter.Bounds = new Rectangle(12, 78, Math.Max(120, hw - 24), 24);
 
-            int histW = 116, fxW = 92, fxGap = 8;
-            int histX = Math.Max(12, hw - 12 - histW);
-            int fxX = Math.Max(12, histX - fxGap - fxW);
-            _btnHistory.Bounds = new Rectangle(histX, hh - 58, histW, 30);
-            if (_btnFocus != null) _btnFocus.Bounds = new Rectangle(fxX, hh - 58, fxW, 30);
-            _lblStat.Bounds = new Rectangle(14, hh - 54, Math.Max(60, fxX - 20), 22);
+            // 底部一排三格，三等分：完成次数 / 计时器 / 待办记录，统一蓝底图形
+            int statGap = 8;
+            int statW = Math.Max(60, (hw - 24 - statGap * 2) / 3);
+            int statY = hh - 58;
+            _lblStat.Bounds = new Rectangle(12, statY, statW, 30);
+            if (_btnFocus != null) _btnFocus.Bounds = new Rectangle(12 + statW + statGap, statY, statW, 30);
+            _btnHistory.Bounds = new Rectangle(12 + (statW + statGap) * 2, statY, statW, 30);
 
             // 闹钟
             _btnAddAlarm.Left = hw - 52;
@@ -4679,8 +4827,9 @@ namespace DesktopNotes
                 _calcKeys[i].Bounds = new Rectangle(12 + col * (bw + 8), 80 + row * (bh + 8), bw, bh);
             }
 
-            // 快捷应用
-            _appFlow.Bounds = new Rectangle(8, 2, Math.Max(120, hw - 16), Math.Max(80, hh - 12));
+            // 快捷应用：面板左右与上面天气卡对齐（天气卡是 12 ~ w-12）
+            _appFlow.Bounds = new Rectangle(4, 2, Math.Max(120, hw - 8), Math.Max(80, hh - 12));
+            _appFlow.TileLayout();
 
             ReflowRows();
         }
@@ -4749,6 +4898,35 @@ namespace DesktopNotes
                     }
                     catch { }
                 };
+                // 传文件：开始／进度／失败，都直接刷到对应聊天窗里
+                _lan.FileStart += (peer, msg) =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                            BeginInvoke(new Action(() => OnLanFileStart(peer, msg)));
+                    }
+                    catch { }
+                };
+                _lan.FileProgress += (peer, msg) =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                            BeginInvoke(new Action(() => OnLanFileTick(peer, msg)));
+                    }
+                    catch { }
+                };
+                _lan.FileFailed += (peer, msg, why) =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                            BeginInvoke(new Action(() => OnLanFileFail(peer, msg, why)));
+                    }
+                    catch { }
+                };
+
                 _lan.Accepter = (peer, fname, size) =>
                 {
                     Func<bool> ask = () => MessageBox.Show(this,
@@ -4898,9 +5076,57 @@ namespace DesktopNotes
             f.Show(this);
         }
 
-        // 收到别人发来的消息
-        private void OnLanMessage(LanPeer peer, ChatMsg msg)
+        // 找这个人的聊天窗；open=true 时没开就开一个
+        private ChatForm LanChatOf(LanPeer peer, bool open)
         {
+            if (peer == null) return null;
+            var pp = peer;
+            if (_lan != null)
+            {
+                var fresh = _lan.Resolve(peer);
+                if (fresh != null) pp = fresh;
+            }
+            string key = (pp.Name ?? "") + "@" + (pp.Ip ?? "");
+
+            ChatForm f;
+            if (!_chats.TryGetValue(key, out f) || f == null || f.IsDisposed)
+            {
+                if (!open) return null;
+                OpenLanChat(pp);
+                _chats.TryGetValue(key, out f);
+                if (f == null || f.IsDisposed) return null;
+            }
+            if (!f.Visible) f.Show(this);
+            return f;
+        }
+
+        // 对方开始发文件：先把气泡放出来，别让界面空着
+        private void OnLanFileStart(LanPeer peer, ChatMsg msg)
+        {
+            if (msg == null) return;
+            msg.Time = DateTime.Now.ToString("HH:mm");
+            var f = LanChatOf(peer, true);
+            if (f != null) f.TransferStart(msg);
+            else ChatStore.Add((peer.Name ?? "") + "@" + (peer.Ip ?? ""), msg);
+        }
+
+        // 传输进度
+        private void OnLanFileTick(LanPeer peer, ChatMsg msg)
+        {
+            var f = LanChatOf(peer, false);
+            if (f != null) f.TransferTick(msg);
+        }
+
+        // 传失败了：把原因写在气泡里，不再静默吞掉
+        private void OnLanFileFail(LanPeer peer, ChatMsg msg, string why)
+        {
+            if (msg != null) msg.Error = why;
+            var f = LanChatOf(peer, false);
+            if (f != null) f.TransferTick(msg);
+        }
+
+        // 收到别人发来的消息
+        private void OnLanMessage(LanPeer peer, ChatMsg msg)        {
             if (msg == null) return;
             string key = (peer.Name ?? "") + "@" + (peer.Ip ?? "");
             msg.Time = DateTime.Now.ToString("HH:mm");
@@ -5046,10 +5272,14 @@ namespace DesktopNotes
         // ---------------- 窗口行为 ----------------
         private void ToggleCollapse()
         {
+            // 收/展时如果本来就贴着屏幕右下角，就继续贴着，别收起来以后悬在半空
+            var wa = (Screen.FromHandle(Handle) ?? Screen.PrimaryScreen).WorkingArea;
+            bool dockRight = Math.Abs(Location.X + Width - wa.Right) <= 8;
+            bool dockBottom = Math.Abs(Location.Y + Height - wa.Bottom) <= 8;
             if (_collapsed)
             {
-                MinimumSize = new Size(356, 430);
-                Height = Math.Max(430, _expandedHeight);
+                MinimumSize = new Size(MinWinW(), 460);
+                Height = Math.Max(460, _expandedHeight);
                 _weather.Visible = !_lanOn;
                 _tabs.Visible = true;
                 _host.Visible = true;
@@ -5062,7 +5292,7 @@ namespace DesktopNotes
             else
             {
                 _expandedHeight = Math.Max(320, Height);
-                MinimumSize = new Size(356, CapH);
+                MinimumSize = new Size(MinWinW(), CapH);
                 Height = CapH;
                 _weather.Visible = false;
                 _tabs.Visible = false;
@@ -5075,6 +5305,8 @@ namespace DesktopNotes
             }
             if (_btnSaveAs != null) _btnSaveAs.Visible = !_collapsed && !string.IsNullOrEmpty(_pendingFile);
             LayoutUi();
+            if (dockBottom && dockRight) SnapBottomRight();
+            else if (dockBottom) Location = new Point(Location.X, wa.Bottom - Height);
             Invalidate(true);
             Update();
         }
@@ -5620,6 +5852,18 @@ namespace DesktopNotes
             // 先把数据存盘：下面一要改 exe 的名字，single-file 运行时就可能再也加载不到新程序集
             try { SaveAll(); UL("A0 数据已保存"); } catch (Exception ex) { UL("A0 保存失败 " + ex.Message); }
 
+            // 留个记号：新版本起来后看到它就弹一句「升级完成」给自己和用户一个交代
+            try
+            {
+                string markDir = Path.Combine(dir, "data");
+                Directory.CreateDirectory(markDir);
+                string nv = "";
+                try { nv = FileVersionInfo.GetVersionInfo(pkg).FileVersion ?? ""; } catch { }
+                File.WriteAllText(Path.Combine(markDir, "updated.ok"), nv);
+                UL("A0 已写升级完成标记 " + nv);
+            }
+            catch (Exception ex) { UL("A0 标记写入失败 " + ex.Message); }
+
             UL("A1 ApplyUpdate self=" + self);
 
             try
@@ -5731,6 +5975,30 @@ namespace DesktopNotes
             {
                 string tmp = Path.Combine(Path.GetTempPath(), "DeskroUpdate");
                 if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+            }
+            catch { }
+
+            // 上一版 ApplyUpdate 写下的记号还在 → 说明这次是升级后第一次启动，报一句「升级完成」
+            try
+            {
+                string mark = Path.Combine(_dataDir, "updated.ok");
+                if (File.Exists(mark))
+                {
+                    string nv = "";
+                    try { nv = File.ReadAllText(mark).Trim(); } catch { }
+                    try { File.Delete(mark); } catch { }
+                    string body = "桌小强已更新到最新版本" +
+                                  (string.IsNullOrWhiteSpace(nv) ? "。" : "（" + nv + "）。");
+                    BeginInvoke(new Action(() =>
+                    {
+                        try
+                        {
+                            MessageBox.Show(this, body, "升级完成",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        catch { }
+                    }));
+                }
             }
             catch { }
         }
@@ -5952,21 +6220,54 @@ namespace DesktopNotes
         {
             TopMost = _cfg.Topmost;
 
-            var wa = Screen.PrimaryScreen.WorkingArea;
+            // 打开就贴在鼠标所在那块桌面的左下角
+            var sc = Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen;
+            var wa = sc.WorkingArea;
+            // 老配置里记的是以前的默认宽度（392/400），一律换成新的最瘦宽度；高度也抬到瘦高比例
+            if (_cfg.Width <= 400)
+            {
+                _cfg.Width = MinWinW();
+                if (_cfg.Height < 720) _cfg.Height = 720;
+            }
             int w = Math.Max(MinimumSize.Width, Math.Min(_cfg.Width, wa.Width - 20));
             int h = Math.Max(MinimumSize.Height, Math.Min(_cfg.Height, wa.Height - 20));
             ClientSize = new Size(w, h);
             _expandedHeight = h;
 
-            int x = _cfg.HasPos ? _cfg.X : wa.Right - Width - 40;
-            int y = _cfg.HasPos ? _cfg.Y : wa.Top + 80;
+            // 紧贴左下角：左边贴屏幕边、底边贴任务栏上沿
+            SnapBottomRight();
 
-            if (x < wa.Left) x = wa.Left;
-            if (y < wa.Top) y = wa.Top;
-            if (x + Width > wa.Right) x = wa.Right - Width;
-            if (y + Height > wa.Bottom) y = wa.Bottom - Height;
-            Location = new Point(x, y);
+            // 布局跑完窗口的实际高度才定下来，再贴两次底边，确保严丝合缝
+            try
+            {
+                BeginInvoke(new Action(SnapBottomRight));
+                var t = new System.Windows.Forms.Timer { Interval = 400 };
+                t.Tick += (s2, e2) => { t.Stop(); t.Dispose(); SnapBottomRight(); };
+                t.Start();
+            }
+            catch { }
         }
+
+        // 贴到当前桌面的右下角（用真实窗口矩形定位，不跟 WinForms 的 Height 较劲）
+        private void SnapBottomRight()
+        {
+            try
+            {
+                var scr = IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen;
+                var wa = (scr ?? Screen.PrimaryScreen).WorkingArea;
+                RECTW r;
+                int ww, wh;
+                if (GetWindowRect(Handle, out r)) { ww = r.Right - r.Left; wh = r.Bottom - r.Top; }
+                else { ww = Width; wh = Height; }
+                Location = new Point(wa.Right - ww, wa.Bottom - wh);
+            }
+            catch { }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECTW { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECTW r);
 
         // ---------------- 头像 ----------------
         private void LoadAvatar()
@@ -6028,6 +6329,248 @@ namespace DesktopNotes
                 catch (Exception ex)
                 {
                     MessageBox.Show(this, "头像修改失败：" + ex.Message, "提示");
+                }
+            }
+        }
+
+        // ---------------- 摸鱼时间（MyDouyin：抖音 / 红果短剧） ----------------
+        // 用户只装桌小强就够了：第一次点先去网上取一份客户端放进 data\tools，之后直接拉起
+        private static readonly string[] FishUrls =
+        {
+            "https://gh-proxy.com/https://github.com/margbug01/MyDouyin/releases/latest/download/MyDouyin.exe",
+            "https://hk.gh-proxy.com/https://github.com/margbug01/MyDouyin/releases/latest/download/MyDouyin.exe",
+            "https://ghfast.top/https://github.com/margbug01/MyDouyin/releases/latest/download/MyDouyin.exe",
+            "https://github.com/margbug01/MyDouyin/releases/latest/download/MyDouyin.exe",
+        };
+
+        private string FishExePath()
+        {
+            return Path.Combine(Path.Combine(_dataDir, "tools"), "MyDouyin.exe");
+        }
+
+        private void LaunchFish()
+        {
+            if (_fishBusy) return;
+            string exe = FishExePath();
+            long local = 0;
+            try
+            {
+                var fi = new FileInfo(exe);
+                if (fi.Exists && fi.Length > 10 * 1024 * 1024) local = fi.Length;
+            }
+            catch { }
+
+            _fishBusy = true;
+            long len0 = local;
+            ThreadPool.QueueUserWorkItem(_ => FetchFish(exe, len0));
+        }
+
+        // 只问线上文件多大，不下正文；问不到返回 -1
+        private static long RemoteFishLength(string url)
+        {
+            try
+            {
+                using (var hc = new HttpClient())
+                {
+                    hc.Timeout = TimeSpan.FromSeconds(8);
+                    hc.DefaultRequestHeaders.UserAgent.ParseAdd("Deskro-Fish/1.0");
+                    try
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                        using (var resp = hc.SendAsync(req).Result)
+                        {
+                            if (resp.IsSuccessStatusCode && resp.Content.Headers.ContentLength > 0)
+                                return resp.Content.Headers.ContentLength.Value;
+                        }
+                    }
+                    catch { }
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                    {
+                        req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
+                        using (var resp = hc.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).Result)
+                        {
+                            var cr = resp.Content.Headers.ContentRange;
+                            if (cr != null && cr.HasLength) return cr.Length.Value;
+                            if (resp.Content.Headers.ContentLength > 0) return resp.Content.Headers.ContentLength.Value;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        // 顶部「投屏」胶囊：打开手机投屏模块（手机互联）
+        private void OpenPhone()
+        {
+            try
+            {
+                if (_phone != null && !_phone.IsDisposed) { _phone.Activate(); return; }
+                _phone = new PhoneLinkForm(_dataDir);
+                _phone.FormClosed += (s, e) => _phone = null;
+                // 不给 Owner：投屏窗口独立，主程序最小化时不跟着收下去
+                _phone.Show();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "打不开手机投屏：" + ex.Message, "手机投屏", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void StartFish(string exe)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(exe)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = Path.GetDirectoryName(exe)
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "打不开摸鱼时间：" + ex.Message, "摸鱼时间", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private static bool IsValidTool(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.Length < 10 * 1024 * 1024) return false;
+                using (var fs = File.OpenRead(path))
+                {
+                    int a = fs.ReadByte(), b = fs.ReadByte();
+                    return a == 'M' && b == 'Z';
+                }
+            }
+            catch { return false; }
+        }
+
+        private void FetchFish(string exe, long localLen)
+        {
+            // 本地已有版本：先只问线上多大。问不到、或者大小一致（同一版本）就直接开旧的，不打扰用户。
+            bool isUpdate = localLen > 0;
+            if (isUpdate)
+            {
+                long remote = -1;
+                foreach (string u in FishUrls)
+                {
+                    remote = RemoteFishLength(u);
+                    if (remote > 10 * 1024 * 1024) break;
+                }
+                if (remote <= 0 || Math.Abs(remote - localLen) < 1024 * 1024)
+                {
+                    _fishBusy = false;
+                    try { Invoke(new Action(() => StartFish(exe))); } catch { }
+                    return;
+                }
+            }
+            string tip = isUpdate ? "发现新版本，正在更新…" : "正在首次准备，约 50 MB…";
+
+            string dir = Path.GetDirectoryName(exe);
+            string tmp = exe + ".part";
+            UpdateProgressDialog dlg = null;
+            try { Directory.CreateDirectory(dir); } catch { }
+
+            try
+            {
+                Invoke(new Action(() =>
+                {
+                    dlg = new UpdateProgressDialog("摸鱼时间", "桌小强 · 摸鱼时间");
+                    // 明确按主窗口居中，避免落到屏幕左上角
+                    dlg.StartPosition = FormStartPosition.Manual;
+                    dlg.Location = new Point(
+                        Left + (Width - dlg.Width) / 2,
+                        Top + (Height - dlg.Height) / 2);
+                    dlg.Show(this);
+                }));
+            }
+            catch
+            {
+                _fishBusy = false;
+                return;
+            }
+
+            bool ok = false;
+            foreach (string u in FishUrls)
+            {
+                try
+                {
+                    if (dlg != null) dlg.Report(tip, 2);
+                    DownloadFish(u, tmp, dlg);
+                    if (IsValidTool(tmp))
+                    {
+                        try { if (File.Exists(exe)) File.Delete(exe); } catch { }
+                        File.Move(tmp, exe);
+                        ok = true;
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            if (dlg != null) dlg.CloseSafe();
+            _fishBusy = false;
+
+            if (ok)
+            {
+                try { Invoke(new Action(() => StartFish(exe))); } catch { }
+            }
+            else if (isUpdate)
+            {
+                // 更新失败不能把人挡在门外：照样开本地这份
+                try { Invoke(new Action(() => StartFish(exe))); } catch { }
+            }
+            else
+            {
+                try
+                {
+                    Invoke(new Action(() =>
+                    {
+                        MessageBox.Show(this,
+                            "网络繁忙，请稍后再试。\r\n\r\n首次点开需要联网下载一次摸鱼客户端（约 50 MB），下好以后就不用再下了。",
+                            "摸鱼时间", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }));
+                }
+                catch { }
+            }
+        }
+
+        private void DownloadFish(string url, string path, UpdateProgressDialog dlg)
+        {
+            using (var hc = new HttpClient())
+            {
+                hc.Timeout = TimeSpan.FromMinutes(6);
+                hc.DefaultRequestHeaders.UserAgent.ParseAdd("Deskro-Fish/1.0");
+                using (var resp = hc.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).Result)
+                {
+                    resp.EnsureSuccessStatusCode();
+                    long total = resp.Content.Headers.ContentLength ?? -1;
+                    using (var st = resp.Content.ReadAsStreamAsync().Result)
+                    using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        var buf = new byte[131072];
+                        long got = 0;
+                        int n, last = -1;
+                        while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            fs.Write(buf, 0, n);
+                            got += n;
+                            int pct = total > 0 ? (int)(got * 96 / total) : 50;
+                            if (pct != last)
+                            {
+                                last = pct;
+                                string mb = (got / 1048576.0).ToString("0.0");
+                                string txt = total > 0
+                                    ? "正在下载摸鱼客户端… " + (got * 100 / total) + "%（" + mb + " MB）"
+                                    : "正在下载摸鱼客户端… " + mb + " MB";
+                                if (dlg != null) dlg.Report(txt, pct);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6104,6 +6647,7 @@ namespace DesktopNotes
                 {
                     _pendingFile = file;
                     if (_btnSaveAs != null) _btnSaveAs.Visible = !_collapsed;
+                    LayoutUi();     // 让「保存录音」顶到第一排「快速录音」的位置上
                 }
                 else
                 {
@@ -6124,6 +6668,7 @@ namespace DesktopNotes
             {
                 _pendingFile = null;
                 if (_btnSaveAs != null) _btnSaveAs.Visible = false;
+                LayoutUi();
                 return;
             }
 
@@ -6152,6 +6697,7 @@ namespace DesktopNotes
                     }
                     _pendingFile = null;
                     if (_btnSaveAs != null) _btnSaveAs.Visible = false;
+                    LayoutUi();      // 存完了，「快速录音」回到原位
                     ShowRecordToast(target);
                 }
                 catch (Exception ex)
@@ -6179,6 +6725,7 @@ namespace DesktopNotes
             catch { }
             _pendingFile = null;
             if (_btnSaveAs != null) _btnSaveAs.Visible = false;
+            LayoutUi();
         }
 
         private void ShowRecordToast(string file)
@@ -7572,9 +8119,11 @@ namespace DesktopNotes
         private readonly Label _msg;
         private readonly ProgressBar _bar;
 
-        public UpdateProgressDialog()
+        public UpdateProgressDialog() : this("软件更新", "桌小强 · 更新") { }
+
+        public UpdateProgressDialog(string caption, string heading)
         {
-            Text = "软件更新";
+            Text = caption;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = false;
@@ -7587,7 +8136,7 @@ namespace DesktopNotes
 
             _title = new Label
             {
-                Text = "桌小强 · 更新",
+                Text = heading,
                 Bounds = new Rectangle(20, 16, 326, 26),
                 ForeColor = Theme.TextColor,
                 Font = Theme.F(13f, FontStyle.Bold)
